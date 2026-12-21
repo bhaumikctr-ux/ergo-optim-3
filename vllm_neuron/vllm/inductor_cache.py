@@ -305,6 +305,8 @@ def _model_graph_switches() -> dict[str, str]:
         # decode MoE NKI kernel DMA descriptor mode and weight multi-buffer count
         ("VLLM_NEURON_ERGO_TKG_DGE", "auto"),
         ("VLLM_NEURON_ERGO_TKG_NBUF", "6"),
+        # prefill FP8 MoE CTE block size: 256 (default), 128, or auto (128 for T <= 4096)
+        ("VLLM_NEURON_ERGO_MOE_PREFILL_BLOCK", "256"),
         # how an FP8 global layer's cache is bound (uint8, bf16, separate, separate_fp8): another dtype of the cache inputs
         ("VLLM_NEURON_FP8_KV_CARRIER", "uint8"),
     ):

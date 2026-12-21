@@ -58,12 +58,38 @@ _TKG_MAX_T = 32
 _ROWS_MAX_T = 256
 _PREFILL_MIN_T = 129
 _PREFILL_BLOCK = 256
+_PREFILL_BLOCK_MODES = ("256", "128", "auto")
+_PREFILL_BLOCK_DEFAULT = "256"
+_PREFILL_B128_AUTO_MAX_T = 4096
 _TKG_DGE_MODES = ("auto", "hw", "hw2")
 _TKG_DGE_DEFAULT = "auto"
 _TKG_NBUF_DEFAULT = 6
 from .mxfp4 import expert_fp8_format, fp8_dtype, max_shift, mxfp4_to_fp8_rows
 
 logger = logging.getLogger(__name__)
+
+
+def prefill_moe_block_mode() -> str:
+    """Prefill FP8 MoE CTE block size mode (``VLLM_NEURON_ERGO_MOE_PREFILL_BLOCK``):
+    ``256`` (default), ``128``, or ``auto`` (128 for ``T <= 4096``, else 256)."""
+    raw = os.environ.get("VLLM_NEURON_ERGO_MOE_PREFILL_BLOCK", "").strip().lower()
+    if not raw:
+        return _PREFILL_BLOCK_DEFAULT
+    if raw not in _PREFILL_BLOCK_MODES:
+        raise ValueError(
+            f"VLLM_NEURON_ERGO_MOE_PREFILL_BLOCK must be one of {_PREFILL_BLOCK_MODES}, got {raw!r}"
+        )
+    return raw
+
+
+def prefill_moe_block_size(num_tokens: int) -> int:
+    """Resolve the FP8 prefill MoE CTE block size for ``num_tokens`` tokens."""
+    mode = prefill_moe_block_mode()
+    if mode == "128":
+        return 128
+    if mode == "256":
+        return 256
+    return 128 if num_tokens <= _PREFILL_B128_AUTO_MAX_T else 256
 
 
 def tkg_dge_mode() -> str:
@@ -511,17 +537,37 @@ class ErgoMoE(nn.Module):
         import vllm_neuron.functional as NF
         from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
 
-        from .kernels.moe_cte import ergo_moe_cte_kernel
+        from .kernels.moe_cte import ergo_moe_cte_b128_kernel, ergo_moe_cte_kernel
 
+        block_size = prefill_moe_block_size(x.shape[0])
         aff, tok, blk, cond = NF.build_blockwise_mapping(
             expert_affinities=comb,
             num_local_experts=self.num_local,
             num_experts_per_token=self.top_k,
-            block_size=_PREFILL_BLOCK,
+            block_size=block_size,
             moe_group=self.tp_group,
             tp_degree=1,
         )
         cond = torch.cat([cond, cond.new_zeros(2)])
+        if block_size == 128:
+            out = wrap_nki(ergo_moe_cte_b128_kernel)[2](
+                hidden_states=x,
+                expert_affinities_masked=aff.float(),
+                up_weight=self.up_weight,
+                up_scale=self.up_scale,
+                down_weight=self.down_weight,
+                down_scale=self.down_scale,
+                expert_norm=self.expert_norm,
+                token_position_to_id=tok,
+                block_to_expert=blk,
+                conditions=cond,
+                block_size=128,
+                eps=self.eps,
+                fp32_acc=_PREFILL_FP32_ACC,
+            )
+            out = out[0] if isinstance(out, (tuple, list)) else out
+            return out.float()
+
         # The kernel reads the gate/up scale as [E, 2, I]; Ergo has no gate.
         up_s = (
             self.up_scale_cte
@@ -539,7 +585,7 @@ class ErgoMoE(nn.Module):
             token_position_to_id=tok,
             block_to_expert=blk,
             conditions=cond,
-            block_size=_PREFILL_BLOCK,
+            block_size=block_size,
             num_static_block=0,
             eps=self.eps,
             fp32_acc=_PREFILL_FP32_ACC,
