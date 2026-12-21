@@ -58,9 +58,44 @@ _TKG_MAX_T = 32
 _ROWS_MAX_T = 256
 _PREFILL_MIN_T = 129
 _PREFILL_BLOCK = 256
+_TKG_DGE_MODES = ("auto", "hw", "hw2")
+_TKG_DGE_DEFAULT = "auto"
+_TKG_NBUF_DEFAULT = 6
 from .mxfp4 import expert_fp8_format, fp8_dtype, max_shift, mxfp4_to_fp8_rows
 
 logger = logging.getLogger(__name__)
+
+
+def tkg_dge_mode() -> str:
+    """Decode MoE weight DMA descriptor mode (``VLLM_NEURON_ERGO_TKG_DGE``): ``auto`` (default), ``hw``, or ``hw2``.
+
+    ``hw2`` alternates hardware DGE across Sync and Scalar queues instead of GpSimd software DGE.
+    Read at trace time so compile-cache fingerprints and unit tests stay consistent.
+    """
+    raw = os.environ.get("VLLM_NEURON_ERGO_TKG_DGE", "").strip().lower()
+    if not raw:
+        return _TKG_DGE_DEFAULT
+    if raw not in _TKG_DGE_MODES:
+        raise ValueError(f"VLLM_NEURON_ERGO_TKG_DGE must be one of {_TKG_DGE_MODES}, got {raw!r}")
+    return raw
+
+
+def tkg_nbuf() -> int:
+    """Decode MoE weight multi-buffer count (``VLLM_NEURON_ERGO_TKG_NBUF``, default ``6``).
+
+    On Trn2 at full Ergo dimensions (H=8192, I=4096, LNC=2), ``nbuf=6`` is the SBUF-safe default;
+    ``nbuf=8`` exceeds per-partition SBUF capacity.
+    """
+    raw = os.environ.get("VLLM_NEURON_ERGO_TKG_NBUF", "").strip()
+    if not raw:
+        return _TKG_NBUF_DEFAULT
+    try:
+        val = int(raw)
+    except ValueError:
+        raise ValueError(f"VLLM_NEURON_ERGO_TKG_NBUF must be a positive integer, got {raw!r}") from None
+    if val < 1:
+        raise ValueError(f"VLLM_NEURON_ERGO_TKG_NBUF must be >= 1, got {val}")
+    return val
 
 
 def moe_path(num_tokens: int, reference: bool = False) -> str:
@@ -376,7 +411,7 @@ class ErgoMoE(nn.Module):
             x=x, idx=idx.view(NI, ROW_TILE), item_expert=(item // L).view(1, NI, 1), item_id=item.view(1, NI, 1),
             count=busy.sum().to(torch.int32).view(1, 1),
             up_weight=self.up_weight, up_scale=self.up_scale, down_weight=self.down_weight,
-            dge="auto", nbuf=6,
+            dge=tkg_dge_mode(), nbuf=tkg_nbuf(),
         )
         out = out[0] if isinstance(out, (tuple, list)) else out
         y = out.sum(0).view(El, L * ROW_TILE, -1) * self.down_scale.unsqueeze(1)   # [El, L * 32, H]
@@ -399,7 +434,7 @@ class ErgoMoE(nn.Module):
             up_weight=self.up_weight, up_scale=self.up_scale, down_weight=self.down_weight,
             down_scale=self.down_scale, expert_norm=self.expert_norm,
             comb=comb.t().contiguous(), eps=self.eps,
-            dge="auto", nbuf=6,
+            dge=tkg_dge_mode(), nbuf=tkg_nbuf(),
         )
         return out[0] if isinstance(out, (tuple, list)) else out
 
@@ -417,7 +452,7 @@ class ErgoMoE(nn.Module):
             x=x, ids=ids, count=active.sum().to(torch.int32).view(1, 1),
             up_codes=self.up_codes, up_sc=self.up_sc,
             dn_codes=self.dn_codes, dn_sc=self.dn_sc,
-            dge="auto", nbuf=4, nconv=2,
+            dge=tkg_dge_mode(), nbuf=4, nconv=2,
         )
         out = out[0] if isinstance(out, (tuple, list)) else out
         y = out.sum(0).transpose(1, 2)                                    # [El, H, T] (exact weights, no down_scale)

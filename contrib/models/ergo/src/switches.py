@@ -97,6 +97,8 @@ SWITCHES: dict[str, Switch] = {
     # --- Ergo graph switches with a value list ---
     _E + "FP32_REDUCE": _graph("all", "off", "reduce.py"),
     _E + "VERIFY_ATTN": _graph("rows", "block", "attention.py"),
+    _E + "TKG_DGE": _graph("auto", "hw2", "moe.py"),
+    _E + "TKG_NBUF": _graph("6", "4", "moe.py"),
     _E + "EXPERT_FP8": _graph(
         "e5m2", "e4m3", "mxfp4.py",
         evidence="moe.py:189 takes the dtype of the routed expert weights from expert_fp8_format(): a "

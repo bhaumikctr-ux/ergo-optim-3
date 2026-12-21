@@ -300,6 +300,9 @@ def _model_graph_switches() -> dict[str, str]:
     for name, default in (
         # the stored format of the routed expert weights: another parameter dtype
         ("VLLM_NEURON_ERGO_EXPERT_FP8", "e5m2"),
+        # decode MoE NKI kernel DMA descriptor mode and weight multi-buffer count
+        ("VLLM_NEURON_ERGO_TKG_DGE", "auto"),
+        ("VLLM_NEURON_ERGO_TKG_NBUF", "6"),
         # how an FP8 global layer's cache is bound (uint8, bf16, separate, separate_fp8): another dtype of the cache inputs
         ("VLLM_NEURON_FP8_KV_CARRIER", "uint8"),
     ):
