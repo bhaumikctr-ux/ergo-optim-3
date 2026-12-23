@@ -3183,6 +3183,8 @@ class NeuronModelRunner(
         The SamplingMetadata is updated and copied to the GPU if there is a
         new/resumed/paused/finished request in the batch.
         """
+        if isinstance(self.drafter, DSparkProposer):
+            self.drafter.note_step_requests(scheduler_output, self.requests)
         # Remove finished requests from the cached states.
         for req_id in scheduler_output.finished_req_ids:
             self.requests.pop(req_id, None)

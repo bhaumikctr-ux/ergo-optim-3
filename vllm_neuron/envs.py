@@ -195,6 +195,16 @@ if TYPE_CHECKING:
     # online-softmax merge) instead of running both cores redundantly. Requires VLLM_NEURON_DSPARK_RING_KERNEL=1
     # and LNC=2. Default 0 preserves the existing single-core-write kernel.
     VLLM_NEURON_DSPARK_RING_LNC2: int = 0
+    # 1 = keep finished requests' DSpark KV rings warm in an LRU pool keyed by deterministic prompt-prefix
+    # hashes so multi-turn prefix-cache hits inherit the parent turn's warm 32K draft ring instead of wiping it.
+    # Default 0 preserves FIFO slot allocation and unconditional free_slot().
+    VLLM_NEURON_DSPARK_RING_PREFIX_CACHE: int = 0
+    # Optional extra standby HBM ring slots for VLLM_NEURON_DSPARK_RING_PREFIX_CACHE=1 (0 = reuse max_num_seqs
+    # slots with zero extra HBM). Accounted in backbone.ring_bytes() for KV budget sizing.
+    VLLM_NEURON_DSPARK_RING_EXTRA_SLOTS: int = 0
+    # Optional Host-RAM warm DSpark ring cache capacity in slots (0 = off; lives in CPU RAM with zero HBM cost).
+    # Requires VLLM_NEURON_DSPARK_RING_PREFIX_CACHE=1.
+    VLLM_NEURON_DSPARK_RING_HOST_SLOTS: int = 0
     # 1 = each ring slot lives on one group of ranks instead of all of them. With more ranks than draft KV heads
     # (64 ranks, 8 heads) every KV head is replicated on ranks / heads = 8 ranks, and so was its whole ring. Now a
     # slot's ring is on one rank of the 8, which computes all 8 query heads of its KV head for the requests it holds:
@@ -463,6 +473,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_NEURON_DSPARK_RING_LNC2": lambda: int(
         os.getenv("VLLM_NEURON_DSPARK_RING_LNC2", "0")
+    ),
+    "VLLM_NEURON_DSPARK_RING_PREFIX_CACHE": lambda: int(
+        os.getenv("VLLM_NEURON_DSPARK_RING_PREFIX_CACHE", "0")
+    ),
+    "VLLM_NEURON_DSPARK_RING_EXTRA_SLOTS": lambda: int(
+        os.getenv("VLLM_NEURON_DSPARK_RING_EXTRA_SLOTS", "0")
+    ),
+    "VLLM_NEURON_DSPARK_RING_HOST_SLOTS": lambda: int(
+        os.getenv("VLLM_NEURON_DSPARK_RING_HOST_SLOTS", "0")
     ),
     "VLLM_NEURON_DSPARK_GROUP_RING": lambda: int(
         os.getenv("VLLM_NEURON_DSPARK_GROUP_RING", "0")
