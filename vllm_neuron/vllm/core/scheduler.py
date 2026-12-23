@@ -425,6 +425,9 @@ class NeuronScheduler(Scheduler):
         self.rows_stats = {"spec_steps": 0, "plain_steps": 0, "plain_rows": 0}
         self._rows_clock = 0
         self._rows_cut: list[tuple] = []  # (request, its drafts before the cut, its _rows_last before) of this step
+        self._rows_graph_time_ema: dict[int, float] = {}
+        self._pending_step_rows_graph: dict[int, int] = {}
+        self._last_planned_rows_graph: int | None = None
 
         # Pre-initialize metric labels so they appear at /metrics immediately
         for bucket_size in self.num_batched_tokens_buckets:
@@ -831,7 +834,10 @@ class NeuronScheduler(Scheduler):
 
     def _measures_step_times(self) -> bool:
         return bool(
-            self.decode_target_s or self.ttft_guard_target_s or self._control_file
+            self.decode_target_s
+            or self.ttft_guard_target_s
+            or self._control_file
+            or (self._rows_graphs and dspark_rows.is_confidence_adaptive_enabled())
         )
 
     def _track_waiting(self) -> None:
@@ -1624,6 +1630,12 @@ class NeuronScheduler(Scheduler):
         if len(self._pending_step_kinds) > 64:  # outputs that never came back
             self._pending_step_kinds.clear()
         self._pending_step_kinds[id(scheduler_output)] = (kind, self._clock())
+        planned_graph = self._last_planned_rows_graph
+        self._last_planned_rows_graph = None
+        if planned_graph is not None and kind == "decode":
+            if len(self._pending_step_rows_graph) > 64:
+                self._pending_step_rows_graph.clear()
+            self._pending_step_rows_graph[id(scheduler_output)] = planned_graph
 
     def _note_step_done(self, scheduler_output, model_runner_output=None) -> None:
         """decode_target_ms: a step's time is from when it could start (it was
@@ -1633,6 +1645,7 @@ class NeuronScheduler(Scheduler):
         it gave a request: a verify step gives the accepted drafts and one more."""
         now = self._clock()
         entry = self._pending_step_kinds.pop(id(scheduler_output), None)
+        rows_graph = self._pending_step_rows_graph.pop(id(scheduler_output), None)
         if entry is not None:
             kind, scheduled_at = entry
             start = scheduled_at
@@ -1643,6 +1656,11 @@ class NeuronScheduler(Scheduler):
             self._step_time_ema[kind] = (
                 seconds if prev is None else 0.8 * prev + 0.2 * seconds
             )
+            if rows_graph is not None and kind == "decode" and seconds > 0:
+                g_prev = self._rows_graph_time_ema.get(rows_graph)
+                self._rows_graph_time_ema[rows_graph] = (
+                    seconds if g_prev is None else 0.8 * g_prev + 0.2 * seconds
+                )
             sampled = getattr(model_runner_output, "sampled_token_ids", None)
             if kind == "decode" and sampled:
                 tokens = max(1.0, sum(len(ids) for ids in sampled) / len(sampled))
@@ -1791,6 +1809,32 @@ class NeuronScheduler(Scheduler):
         self._grammar_output_cache = None
         if self._measures_step_times():
             self._note_step_done(scheduler_output, model_runner_output)
+
+        if self._rows_graphs and dspark_rows.is_confidence_adaptive_enabled():
+            now = self._clock()
+            draft_conf = getattr(model_runner_output, "draft_confidences", None)
+            if isinstance(draft_conf, dict):
+                for req_id, probs in draft_conf.items():
+                    req = self.requests.get(req_id)
+                    if req is not None:
+                        req._dspark_conf = probs
+            req_ids_out = getattr(model_runner_output, "req_ids", None) or ()
+            sampled_out = getattr(model_runner_output, "sampled_token_ids", None) or ()
+            for req_id, tok_ids in zip(req_ids_out, sampled_out):
+                if not tok_ids:
+                    continue
+                req = self.requests.get(req_id)
+                if req is None:
+                    continue
+                if getattr(req, "_dspark_decode_started_at", None) is None:
+                    req._dspark_decode_started_at = now
+                accepted = max(0, len(tok_ids) - 1)
+                prev_acc = getattr(req, "_dspark_acc_ema", None)
+                req._dspark_acc_ema = (
+                    float(accepted)
+                    if prev_acc is None
+                    else 0.7 * prev_acc + 0.3 * float(accepted)
+                )
 
         ec_out = getattr(model_runner_output, "ec_connector_output", None)
         worker_meta = getattr(ec_out, "ec_connector_worker_meta", None)
@@ -3923,14 +3967,66 @@ class NeuronScheduler(Scheduler):
             whole = sent > 0 and r.num_output_tokens - outputs - 1 == sent
             keys.append((0 if whole else (1 if drafted_at < 0 else 2), drafted_at, i))
         rank = sorted(range(len(running)), key=keys.__getitem__)
-        plan = dspark_rows.plan_step(
-            avail,
-            self.num_spec_tokens,
-            self._rows_graphs,
-            self.num_seqs_buckets,
-            rank,
-            block_aligned=dspark_rows.is_block_rows_enabled(),
-        )
+        block_aligned = dspark_rows.is_block_rows_enabled()
+        share_pad = dspark_rows.is_share_pad_enabled()
+        if dspark_rows.is_confidence_adaptive_enabled():
+            now = self._clock()
+            confidences = []
+            itls = []
+            for r in running:
+                c_vec = getattr(r, "_dspark_conf", None)
+                if c_vec is None:
+                    acc_ema = getattr(r, "_dspark_acc_ema", None)
+                    if acc_ema is not None:
+                        p = min(0.95, max(0.15, float(acc_ema) / (float(acc_ema) + 1.0)))
+                        c_vec = [p] * self.num_spec_tokens
+                confidences.append(c_vec)
+                started = getattr(r, "_dspark_decode_started_at", None)
+                if started is not None and r.num_output_tokens > 0:
+                    itls.append(max(1e-4, (now - started) / float(r.num_output_tokens)))
+                else:
+                    itls.append(None)
+            valid_itls = sorted(v for v in itls if v is not None)
+            med_itl = valid_itls[len(valid_itls) // 2] if valid_itls else None
+            itl_weights = []
+            for r, req_itl in zip(running, itls):
+                # Short-OSL requests suffer disproportionately in P90 ITL (cold ring + few tokens
+                # to amortize prefill/interleave stalls). Give a gentle priority weight <= 1.25.
+                out_toks = max(0, int(r.num_output_tokens))
+                short_boost = (
+                    1.25
+                    if out_toks < 64
+                    else (1.0 + 0.25 * max(0.0, (256.0 - out_toks) / 192.0))
+                )
+                lag_boost = (
+                    min(1.6, max(1.0, req_itl / med_itl))
+                    if (req_itl is not None and med_itl is not None and med_itl > 0.0)
+                    else 1.0
+                )
+                itl_weights.append(short_boost * lag_boost)
+            plan = dspark_rows.plan_step_confidence(
+                avail,
+                confidences,
+                self.num_spec_tokens,
+                self._rows_graphs,
+                self.num_seqs_buckets,
+                itl_weights=itl_weights,
+                graph_costs=self._rows_graph_time_ema or None,
+                min_prob=dspark_rows.confidence_min_prob(),
+                block_aligned=block_aligned,
+                share_pad_row=share_pad,
+            )
+        else:
+            plan = dspark_rows.plan_step(
+                avail,
+                self.num_spec_tokens,
+                self._rows_graphs,
+                self.num_seqs_buckets,
+                rank,
+                block_aligned=block_aligned,
+                share_pad_row=share_pad,
+            )
+        self._last_planned_rows_graph = plan.graph_rows if plan is not None else None
         drafts = plan.drafts if plan is not None else (0,) * len(running)
         self._rows_cut = []
         for r, d in zip(running, drafts):

@@ -343,9 +343,11 @@ def _model_graph_switches() -> dict[str, str]:
     if dspark_stack.enabled():
         # DSpark with packed prefill or the split pool: the drafter's prefill graph takes one slot per packed request
         switches[dspark_stack.ENV] = "1"
-    if os.environ.get("VLLM_NEURON_ERGO_VERIFY_ATTN", "").strip().lower() == "block":
-        # a DSpark verify block as requests of K + 1 tokens: another decode graph; "rows" (the default) is not listed
-        switches["VLLM_NEURON_ERGO_VERIFY_ATTN"] = "block"
+    verify_attn = os.environ.get("VLLM_NEURON_ERGO_VERIFY_ATTN", "").strip().lower()
+    if verify_attn in ("block", "block_rows"):
+        # a DSpark verify block as requests of K + 1 tokens ("block") or grouped block_rows ("block_rows"):
+        # another decode graph; "rows" (the default) is not listed
+        switches["VLLM_NEURON_ERGO_VERIFY_ATTN"] = verify_attn
     return switches
 
 
@@ -396,11 +398,14 @@ def build_fingerprint_inputs(
         # The verify and drafter graphs take the listed row counts (and K as configured): other graphs, listed while on.
         switches["VLLM_NEURON_DSPARK_ROWS"] = os.environ["VLLM_NEURON_DSPARK_ROWS"].replace(" ", "")
         switches["DSPARK_NUM_SPECULATIVE_TOKENS"] = str(spec.num_speculative_tokens)
+    if os.environ.get("VLLM_NEURON_DSPARK_ROWS_SHARE_PAD", "0").strip() == "1" and getattr(spec, "method", None) == "dspark":
+        switches["VLLM_NEURON_DSPARK_ROWS_SHARE_PAD"] = "1"
+    if os.environ.get("VLLM_NEURON_DSPARK_CONFIDENCE_ADAPTIVE", "0").strip() == "1" and getattr(spec, "method", None) == "dspark":
+        switches["VLLM_NEURON_DSPARK_CONFIDENCE_ADAPTIVE"] = "1"
     if os.environ.get("VLLM_NEURON_DSPARK_RING_LNC2", "0").strip() == "1" and getattr(spec, "method", None) == "dspark":
         switches["VLLM_NEURON_DSPARK_RING_LNC2"] = "1"
     if (
-        os.environ.get("VLLM_NEURON_DSPARK_RING_PREFIX_CACHE", "0").strip() == "1"
-        and int(os.environ.get("VLLM_NEURON_DSPARK_RING_EXTRA_SLOTS", "0") or 0) > 0
+        int(os.environ.get("VLLM_NEURON_DSPARK_RING_EXTRA_SLOTS", "0") or 0) > 0
         and getattr(spec, "method", None) == "dspark"
     ):
         switches["VLLM_NEURON_DSPARK_RING_EXTRA_SLOTS"] = os.environ[

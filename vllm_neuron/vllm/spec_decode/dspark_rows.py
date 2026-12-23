@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
-from typing import Sequence
+from typing import Mapping, Sequence
 
 import numpy as np
 
@@ -35,12 +35,36 @@ MAX_ROWS = 128
 
 ENV = "VLLM_NEURON_DSPARK_ROWS"
 BLOCK_VERIFY_MAX_S = 8
+_TRUTHY = ("1", "true", "yes", "on")
 
 
 def is_block_rows_enabled(environ=None) -> bool:
     """Whether ``VLLM_NEURON_ERGO_VERIFY_ATTN=block_rows`` is enabled (default off = ``rows``)."""
     env = os.environ if environ is None else environ
     return str(env.get("VLLM_NEURON_ERGO_VERIFY_ATTN", "rows")).strip() == "block_rows"
+
+
+def is_share_pad_enabled(environ=None) -> bool:
+    """Whether ``VLLM_NEURON_DSPARK_ROWS_SHARE_PAD=1`` is enabled (default off)."""
+    env = os.environ if environ is None else environ
+    return str(env.get("VLLM_NEURON_DSPARK_ROWS_SHARE_PAD", "0")).strip().lower() in _TRUTHY
+
+
+def is_confidence_adaptive_enabled(environ=None) -> bool:
+    """Whether ``VLLM_NEURON_DSPARK_CONFIDENCE_ADAPTIVE=1`` is enabled (default off)."""
+    env = os.environ if environ is None else environ
+    return str(env.get("VLLM_NEURON_DSPARK_CONFIDENCE_ADAPTIVE", "0")).strip().lower() in _TRUTHY
+
+
+def confidence_min_prob(environ=None) -> float:
+    """Minimum cumulative survival probability kept by confidence-adaptive verify (default 0.15)."""
+    env = os.environ if environ is None else environ
+    raw = str(env.get("VLLM_NEURON_DSPARK_CONF_MIN_PROB", "0.15")).strip()
+    try:
+        val = float(raw) if raw else 0.15
+    except ValueError:
+        val = 0.15
+    return min(0.99, max(0.0, val))
 
 
 def block_verify_width(padded_reqs: int, graph_rows: int) -> int:
@@ -174,6 +198,7 @@ def _plan_step_block_aligned(
     padded: int,
     graphs: Sequence[int],
     order: list[int],
+    share_pad_row: bool = False,
 ) -> RowPlan | None:
     """Plan a verify step whose requests are aligned to ``S = block_verify_width(padded, graph)`` blocks."""
     n = len(caps)
@@ -182,7 +207,9 @@ def _plan_step_block_aligned(
     for g in graphs:
         s = block_verify_width(padded, g)
         b_blocks = g // s
-        pad_blocks = (pad_slots + s - 1) // s if pad_slots > 0 else 0
+        pad_blocks = (1 if pad_slots > 0 else 0) if share_pad_row else (
+            (pad_slots + s - 1) // s if pad_slots > 0 else 0
+        )
         need_blocks = sum((c + 1 + s - 1) // s for c in caps)
         if need_blocks + pad_blocks <= b_blocks:
             return RowPlan(g, padded, tuple(caps), block_width=s)
@@ -193,7 +220,9 @@ def _plan_step_block_aligned(
     if s <= 1:
         return None
     b_blocks = g // s
-    pad_blocks = (pad_slots + s - 1) // s if pad_slots > 0 else 0
+    pad_blocks = (1 if pad_slots > 0 else 0) if share_pad_row else (
+        (pad_slots + s - 1) // s if pad_slots > 0 else 0
+    )
     avail_blocks = b_blocks - pad_blocks
     if avail_blocks < n:
         return None
@@ -223,6 +252,7 @@ def plan_step(
     buckets: Sequence[int],
     rank: Sequence[int] | None = None,
     block_aligned: bool = False,
+    share_pad_row: bool = False,
 ) -> RowPlan | None:
     """Plan a verify step: how many drafts each request takes, and which graph runs it. None = plain decode step.
 
@@ -230,9 +260,10 @@ def plan_step(
     use, ``graphs`` the listed row counts, ``buckets`` the request buckets, ``rank`` the request indices best first
     (default: in order; the best are the requests whose last block was fully accepted).
 
-    The rows of the step are one per live request plus its drafts, one per padding request of the bucket, and
-    padding up to the graph. The graph is the smallest listed row count that holds every wanted draft; when even
-    the largest cannot, the requests share the rows of the largest (:func:`share_rows`).
+    The rows of the step are one per live request plus its drafts, one per padding request of the bucket (or one
+    shared padding row when ``share_pad_row=True``), and padding up to the graph. The graph is the smallest listed
+    row count that holds every wanted draft; when even the largest cannot, the requests share the rows of the
+    largest (:func:`share_rows`).
 
     Example (graphs 32, 64, 128; K = 7; buckets 1, 2, 4, 8, 16, 32):
         >>> g, b = (32, 64, 128), (1, 2, 4, 8, 16, 32)
@@ -249,13 +280,13 @@ def plan_step(
     if n == 0 or not graphs:
         return None
     padded = padded_requests(n, buckets)
-    pad_rows = padded - n
+    pad_rows = (1 if n < padded else 0) if share_pad_row else (padded - n)
     caps = [min(k, max(0, int(a))) for a in avail]
     if sum(caps) == 0:
         return None
     order = list(rank) if rank is not None else list(range(n))
     if block_aligned:
-        plan = _plan_step_block_aligned(caps, padded, graphs, order)
+        plan = _plan_step_block_aligned(caps, padded, graphs, order, share_pad_row=share_pad_row)
         if plan is not None:
             return plan
     want = n + sum(caps) + pad_rows
@@ -275,12 +306,213 @@ def plan_step(
     return RowPlan(graph, padded, tuple(drafts))
 
 
-def reachable_graphs(k: int, graphs: Sequence[int], buckets: Sequence[int], max_num_seqs: int) -> list[tuple[int, int]]:
+def survival_probs(cap: int, conf: Sequence[float] | None) -> list[float]:
+    """Cumulative draft survival probabilities ``S_j = prod_{m <= j} clamp(c_m, 0.01, 0.99)``.
+
+    When ``conf`` is ``None`` or empty (first step before a request has a confidence output),
+    falls back to a neutral geometric decay ``0.75 ** (j + 1)``.
+    """
+    cap = max(0, int(cap))
+    if cap == 0:
+        return []
+    if not conf:
+        p = 1.0
+        out: list[float] = []
+        for _ in range(cap):
+            p *= 0.75
+            out.append(p)
+        return out
+    p = 1.0
+    out = []
+    last_c = 0.75
+    for j in range(cap):
+        c = float(conf[j]) if j < len(conf) else last_c
+        if not np.isfinite(c):
+            c = 0.5
+        c = min(0.99, max(0.01, c))
+        last_c = c
+        p *= c
+        out.append(p)
+    return out
+
+
+def allocate_confidence_rows(
+    caps: Sequence[int],
+    survivals: Sequence[Sequence[float]],
+    free: int,
+    itl_weights: Sequence[float] | None = None,
+) -> list[int]:
+    """Exact greedy max-marginal-gain draft allocation across requests.
+
+    Maximizes ``sum_i w_i * sum_{j < d_i} S_{i,j}`` subject to ``sum_i d_i <= free`` and
+    ``0 <= d_i <= caps[i]``. Because ``S_{i,j}`` is non-increasing in ``j``, greedy selection
+    of the highest weighted marginal survival gain is globally optimal.
+    """
+    n = len(caps)
+    free = max(0, int(free))
+    out = [0] * n
+    if n == 0 or free == 0:
+        return out
+    weights = [max(0.01, float(w)) for w in itl_weights] if itl_weights is not None else [1.0] * n
+    budget = min(free, sum(max(0, int(c)) for c in caps))
+    for _ in range(budget):
+        best_i = -1
+        best_key = (-1.0, 0, 0)
+        for i in range(n):
+            d = out[i]
+            if d >= caps[i]:
+                continue
+            gain = weights[i] * float(survivals[i][d])
+            # Prefer higher gain; break ties by smaller current draft count (fairness), then lower index.
+            key = (gain, -d, -i)
+            if key > best_key:
+                best_key = key
+                best_i = i
+        if best_i < 0:
+            break
+        out[best_i] += 1
+    return out
+
+
+def plan_step_confidence(
+    avail: Sequence[int],
+    confidences: Sequence[Sequence[float] | None],
+    k: int,
+    graphs: Sequence[int],
+    buckets: Sequence[int],
+    *,
+    itl_weights: Sequence[float] | None = None,
+    graph_costs: Mapping[int, float] | None = None,
+    min_prob: float = 0.15,
+    block_aligned: bool = False,
+    share_pad_row: bool = False,
+) -> RowPlan | None:
+    """CoRe-Draft confidence-adaptive verify planner over ``VLLM_NEURON_DSPARK_ROWS``.
+
+    Uses per-token cumulative survival probabilities ``S_{i,j}`` from DSpark's confidence head
+    (weighted by P90-ITL priority ``itl_weights``) to:
+      1. Prune low-probability tail drafts with ``S_{i,j} < min_prob``;
+      2. Allocate verify rows (or ``S``-token blocks when ``block_aligned=True``) to maximize
+         expected weighted accepted tokens for each candidate row graph ``g``;
+      3. Select the graph ``g`` maximizing expected weighted tokens per unit step latency
+         ``R(g) / C(g)`` (downshifting e.g. 128->64 or 64->32 when extra tail rows are low-yield).
+    """
+    n = len(avail)
+    if n == 0 or not graphs:
+        return None
+    padded = padded_requests(n, buckets)
+    caps = [min(k, max(0, int(a))) for a in avail]
+    if sum(caps) == 0:
+        return None
+    weights = [max(0.01, float(w)) for w in itl_weights] if itl_weights is not None else [1.0] * n
+    thresh = min(0.99, max(0.0, float(min_prob)))
+
+    survivals: list[list[float]] = []
+    eff_caps: list[int] = []
+    for i in range(n):
+        c_vec = confidences[i] if i < len(confidences) else None
+        s_vec = survival_probs(caps[i], c_vec)
+        survivals.append(s_vec)
+        ec = 0
+        for p in s_vec:
+            if p >= thresh:
+                ec += 1
+            else:
+                break
+        eff_caps.append(ec)
+
+    if sum(eff_caps) == 0:
+        return None
+
+    pad_slots = padded - n
+    pad_rows = (1 if pad_slots > 0 else 0) if share_pad_row else pad_slots
+    best_plan: RowPlan | None = None
+    best_rate = -1.0
+    prev_cost = 0.0
+
+    for g in graphs:
+        raw_cost = (
+            float(graph_costs[g])
+            if (graph_costs is not None and g in graph_costs and float(graph_costs[g]) > 0.0)
+            else 1.0 + 0.005 * float(g)
+        )
+        # Keep candidate graph costs strictly non-decreasing so noisy timing EMAs never prefer a
+        # larger graph for identical draft counts.
+        cost = max(raw_cost, prev_cost * 1.01) if prev_cost > 0.0 else raw_cost
+        prev_cost = cost
+
+        drafts: list[int] | None = None
+        bw = 1
+        if block_aligned:
+            s = block_verify_width(padded, g)
+            if s > 1:
+                b_blocks = g // s
+                pad_blocks = (
+                    (1 if pad_slots > 0 else 0)
+                    if share_pad_row
+                    else ((pad_slots + s - 1) // s if pad_slots > 0 else 0)
+                )
+                avail_blocks = b_blocks - pad_blocks
+                if avail_blocks >= n:
+                    blocks = [1] * n
+                    extra = avail_blocks - n
+                    for _ in range(extra):
+                        best_i = -1
+                        best_key = (0.0, 0, 0)
+                        for i in range(n):
+                            cur_d = blocks[i] * s - 1
+                            if cur_d >= eff_caps[i]:
+                                continue
+                            nxt_d = min(eff_caps[i], (blocks[i] + 1) * s - 1)
+                            gain = weights[i] * sum(survivals[i][cur_d:nxt_d])
+                            key = (gain, -blocks[i], -i)
+                            if key > best_key:
+                                best_key = key
+                                best_i = i
+                        if best_i < 0:
+                            break
+                        blocks[best_i] += 1
+                    drafts = [min(eff_caps[i], blocks[i] * s - 1) for i in range(n)]
+                    bw = s
+
+        if drafts is None:
+            free = g - pad_rows - n
+            if free < 1:
+                continue
+            drafts = allocate_confidence_rows(eff_caps, survivals, free, weights)
+            bw = 1
+
+        if sum(drafts) == 0:
+            continue
+
+        reward = sum(
+            weights[i] * (1.0 + sum(survivals[i][: drafts[i]]))
+            for i in range(n)
+        )
+        rate = reward / cost
+        if rate > best_rate:
+            best_rate = rate
+            best_plan = RowPlan(g, padded, tuple(drafts), block_width=bw)
+
+        if all(drafts[i] >= eff_caps[i] for i in range(n)):
+            # Every surviving draft already fits in g; larger graphs add cost without more reward.
+            break
+
+    return best_plan
+
+
+def reachable_graphs(
+    k: int,
+    graphs: Sequence[int],
+    buckets: Sequence[int],
+    max_num_seqs: int,
+    share_pad_row: bool = False,
+) -> list[tuple[int, int]]:
     """Every ``(request bucket, graph rows)`` pair a verify step can take: what the warm-up compiles.
 
     A step with ``n`` live requests has between ``n + 1`` (one draft) and ``min(n * (K + 1), budget)`` rows, plus
-    the padding requests' rows; the graphs it can take are the listed row counts from the smallest that holds the
-    first to the smallest that holds the last.
+    the padding requests' rows (or 1 shared row when ``share_pad_row=True``); the graphs it can take are the
+    listed row counts from the smallest that holds the first to the smallest that holds the last.
 
     Example:
         >>> reachable_graphs(7, (32, 64, 128), (1, 2, 4, 8, 16, 32), 32)
@@ -292,7 +524,7 @@ def reachable_graphs(k: int, graphs: Sequence[int], buckets: Sequence[int], max_
     top = graphs[-1]
     for n in range(1, max_num_seqs + 1):
         padded = padded_requests(n, buckets)
-        pad_rows = padded - n
+        pad_rows = (1 if n < padded else 0) if share_pad_row else (padded - n)
         lo = n + 1 + pad_rows
         hi = min(n * (k + 1) + pad_rows, top)
         if lo > hi:
@@ -312,12 +544,14 @@ class RowLayout:
     ``num_draft`` [padded_reqs]: drafts of each slot (0 for padding slots).
     ``cu_draft`` / ``cu_sampled`` [padded_reqs]: running totals of drafts and of ``drafts + 1``.
     ``bonus`` [padded_reqs]: the row of each slot's last sampled token.
-    ``target`` [graph_rows - padded_reqs]: the row of each draft's target token (padding entries name row 0).
+    ``target`` [graph_rows - padded_reqs] (or ``[graph_rows - 1]`` when ``share_pad_row=True``): the row of
+        each draft's target token (padding entries name row 0).
     ``live_rows``: rows of the live requests; the rest are the padding slots' rows and padding.
     ``block_width``: block alignment width (1 = compact rows; 2/4/8 = block-aligned for ``block_rows`` verify).
     ``live_row_indices``: flat row positions of the ``live_rows`` live tokens.
     ``gap_prev_row`` / ``gap_pos_offset``: for any non-live gap row inside a partial ``block_width`` block, the
         index of its request's last live row and the positive position offset from it (so positions stay monotonic).
+    ``share_pad_row``: whether all padding slots share the single tail padding row ``graph_rows - 1``.
     """
 
     graph_rows: int
@@ -333,6 +567,7 @@ class RowLayout:
     live_row_indices: np.ndarray | None = None
     gap_prev_row: np.ndarray | None = None
     gap_pos_offset: np.ndarray | None = None
+    share_pad_row: bool = False
 
     @property
     def is_contiguous(self) -> bool:
@@ -350,8 +585,11 @@ class RowLayout:
         src = np.zeros(self.graph_rows, dtype=np.int64)
         if self.block_width <= 1 or self.is_contiguous:
             pos = 0
+            limit = self.live_rows if self.share_pad_row else self.graph_rows
             for i in range(self.padded_reqs):
                 cnt = int(self.num_draft[i]) + 1
+                if pos + cnt > limit:
+                    break
                 src[pos : pos + cnt] = i * stride + np.arange(cnt, dtype=np.int64)
                 pos += cnt
             return src
@@ -375,12 +613,14 @@ def build_layout(
     padded_reqs: int,
     graph_rows: int,
     block_width: int = 1,
+    share_pad_row: bool = False,
 ) -> RowLayout:
     """Index arrays of a step whose live requests hold ``drafts[i]`` drafts each, on a graph of ``graph_rows``.
 
     Rows run request after request (a request's rows are its anchor and its drafts), then one row for each padding
-    slot, then padding rows. When ``block_width > 1``, each live request is aligned to a multiple of
-    ``block_width`` rows so every ``block_width``-row slice belongs to a single request slot.
+    slot (or one shared tail row ``graph_rows - 1`` when ``share_pad_row=True``), then padding rows. When
+    ``block_width > 1``, each live request is aligned to a multiple of ``block_width`` rows so every
+    ``block_width``-row slice belongs to a single request slot.
 
     Raises:
         ValueError: The rows do not fit the graph.
@@ -402,30 +642,54 @@ def build_layout(
     counts = num_draft + 1  # one row for a padding slot too
     cu_draft = np.cumsum(num_draft)
     cu_sampled = np.cumsum(counts)
+    if share_pad_row:
+        cu_sampled = np.minimum(cu_sampled, graph_rows)
     live = n + int(num_draft.sum())
     bw = int(block_width)
+    target_len = max(graph_rows - 1, 0) if share_pad_row else max(graph_rows - padded_reqs, 0)
 
     if bw <= 1:
-        total = int(counts.sum())
-        if total > graph_rows:
-            raise ValueError(f"a step of {total} rows does not fit the {graph_rows}-row graph")
-        row_req = np.full(graph_rows, padded_reqs - 1, dtype=np.int32)
-        row_req[:total] = np.repeat(np.arange(padded_reqs, dtype=np.int32), counts)
-        bonus = cu_sampled - 1
-        target = np.zeros(max(graph_rows - padded_reqs, 0), dtype=np.int64)
+        if share_pad_row:
+            pad_rows = 1 if n < padded_reqs else 0
+            total = live + pad_rows
+            if total > graph_rows:
+                raise ValueError(f"a step of {total} rows does not fit the {graph_rows}-row graph")
+            row_req = np.full(graph_rows, padded_reqs - 1, dtype=np.int32)
+            row_req[:live] = np.repeat(np.arange(n, dtype=np.int32), counts[:n])
+            bonus = np.full(padded_reqs, graph_rows - 1, dtype=np.int64)
+            bonus[:n] = cu_sampled[:n] - 1
+        else:
+            total = int(counts.sum())
+            if total > graph_rows:
+                raise ValueError(f"a step of {total} rows does not fit the {graph_rows}-row graph")
+            row_req = np.full(graph_rows, padded_reqs - 1, dtype=np.int32)
+            row_req[:total] = np.repeat(np.arange(padded_reqs, dtype=np.int32), counts)
+            bonus = cu_sampled - 1
+        target = np.zeros(target_len, dtype=np.int64)
         t = 0
         for i in range(n):
             d = int(num_draft[i])
             start = int(cu_sampled[i]) - d - 1
             target[t : t + d] = np.arange(start, start + d)
             t += d
-        return RowLayout(graph_rows, padded_reqs, row_req, num_draft, cu_draft, cu_sampled, bonus, target, live)
+        return RowLayout(
+            graph_rows,
+            padded_reqs,
+            row_req,
+            num_draft,
+            cu_draft,
+            cu_sampled,
+            bonus,
+            target,
+            live,
+            share_pad_row=share_pad_row,
+        )
 
     if graph_rows % bw != 0:
         raise ValueError(f"block_width={bw} does not divide graph_rows={graph_rows}")
     row_req = np.full(graph_rows, padded_reqs - 1, dtype=np.int32)
     bonus = np.zeros(padded_reqs, dtype=np.int64)
-    target = np.zeros(max(graph_rows - padded_reqs, 0), dtype=np.int64)
+    target = np.zeros(target_len, dtype=np.int64)
     live_indices = np.empty(live, dtype=np.int64)
     gap_prev = np.full(graph_rows, -1, dtype=np.int64)
     gap_off = np.zeros(graph_rows, dtype=np.int64)
@@ -454,12 +718,21 @@ def build_layout(
         pos += span
 
     pad_slots = padded_reqs - n
-    if pos + pad_slots > graph_rows:
-        raise ValueError(
-            f"block-aligned step needs {pos + pad_slots} rows (with {pad_slots} pad slots) > graph_rows={graph_rows}"
-        )
-    for p in range(n, padded_reqs):
-        bonus[p] = pos + (p - n)
+    if share_pad_row:
+        need_pad_rows = bw if pad_slots > 0 else 0
+        if pos + need_pad_rows > graph_rows:
+            raise ValueError(
+                f"block-aligned step needs {pos + need_pad_rows} rows (with shared pad block) > graph_rows={graph_rows}"
+            )
+        for p in range(n, padded_reqs):
+            bonus[p] = graph_rows - 1
+    else:
+        if pos + pad_slots > graph_rows:
+            raise ValueError(
+                f"block-aligned step needs {pos + pad_slots} rows (with {pad_slots} pad slots) > graph_rows={graph_rows}"
+            )
+        for p in range(n, padded_reqs):
+            bonus[p] = pos + (p - n)
     return RowLayout(
         graph_rows=graph_rows,
         padded_reqs=padded_reqs,
@@ -474,6 +747,7 @@ def build_layout(
         live_row_indices=live_indices,
         gap_prev_row=gap_prev,
         gap_pos_offset=gap_off,
+        share_pad_row=share_pad_row,
     )
 
 

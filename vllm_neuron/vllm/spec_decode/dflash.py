@@ -222,6 +222,7 @@ class DFlashProposer:
         self.model: nn.Module | None = None
         self.attn_layer_names: list[str] = []
         self.capture_backend_model: nn.Module | None = None
+        self.last_draft_confidences: torch.Tensor | None = None
 
     def _validate_config(self) -> None:
         validate_dflash_config(
@@ -748,6 +749,14 @@ class DFlashProposer:
                 **self._extra_model_inputs(batch_size, device),
             )
             draft_token_ids, drafts_only = model_output[:2]
+            if (
+                not is_warmup
+                and envs.VLLM_NEURON_DSPARK_CONFIDENCE_ADAPTIVE
+                and len(model_output) >= 3
+            ):
+                self.last_draft_confidences = model_output[-1]
+            else:
+                self.last_draft_confidences = None
 
         if not is_warmup:
             NEFF_EXECUTION_COUNT.labels(

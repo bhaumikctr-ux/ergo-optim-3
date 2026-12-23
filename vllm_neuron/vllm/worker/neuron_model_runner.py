@@ -491,6 +491,7 @@ class AsyncNeuronModelRunnerOutput(AsyncModelRunnerOutput):
         partial_prefill_req_ids: set[str] | None = None,
         on_device_logits: torch.Tensor | None = None,
         max_num_logprobs: int | None = None,
+        draft_confidences: torch.Tensor | None = None,
     ):
         self.model_runner_output = model_runner_output
         self._model_runner = model_runner
@@ -499,6 +500,7 @@ class AsyncNeuronModelRunnerOutput(AsyncModelRunnerOutput):
             on_device_logits if max_num_logprobs is not None else None
         )
         self._max_num_logprobs = max_num_logprobs
+        self._draft_confidences = draft_confidences
         # Per-object lock: prevents double-materialization when both the async
         # output thread and the main thread call get_output() on the same object.
         self._lock = threading.Lock()
@@ -600,6 +602,7 @@ class AsyncNeuronModelRunnerOutput(AsyncModelRunnerOutput):
                     # ("Execution queue full").
                     sampled_token_ids.cpu()
                     self._on_device_logits = None
+                    self._draft_confidences = None
                     sampled_token_ids = [
                         [] for _ in range(len(self.model_runner_output.req_ids))
                     ]
@@ -658,6 +661,15 @@ class AsyncNeuronModelRunnerOutput(AsyncModelRunnerOutput):
                 if empty_tokens is not None:
                     sampled_token_ids = empty_tokens
                 self.model_runner_output.sampled_token_ids = sampled_token_ids
+                if self._draft_confidences is not None:
+                    conf_list = self._draft_confidences.cpu().float().tolist()
+                    self._draft_confidences = None
+                    req_ids = self.model_runner_output.req_ids
+                    self.model_runner_output.draft_confidences = {
+                        rid: conf_list[i]
+                        for i, rid in enumerate(req_ids)
+                        if i < len(conf_list)
+                    }
                 logger.debug(
                     "sampled_token_ids on cpu after moving: sampled_token_ids=%s",
                     sampled_token_ids,
@@ -7170,7 +7182,11 @@ class NeuronModelRunner(
                     else 1
                 )
                 rows_layout = dspark_rows.build_layout(
-                    [0] * batch_size, batch_size, rows_graph, block_width=bw
+                    [0] * batch_size,
+                    batch_size,
+                    rows_graph,
+                    block_width=bw,
+                    share_pad_row=dspark_rows.is_share_pad_enabled(),
                 )
                 num_tokens = rows_graph
                 spec_decode_metadata = self._rows_spec_metadata(
@@ -8870,8 +8886,10 @@ class NeuronModelRunner(
                     self._draft_token_ids = [
                         [pad_token_id] * num_spec_tokens for _ in range(num_reqs)
                     ]
+                    self._last_draft_confidences = None
                 else:
                     self._draft_token_ids = None
+                    self._last_draft_confidences = None
             else:
                 logger.debug(
                     "Proposing drafts: max_position=%d, "
@@ -8964,6 +8982,8 @@ class NeuronModelRunner(
             if sampling_metadata is not None and spec_decode_metadata is None
             else None
         )
+        async_draft_conf = getattr(self, "_last_draft_confidences", None)
+        self._last_draft_confidences = None
         async_output = AsyncNeuronModelRunnerOutput(
             model_runner_output=output,
             model_runner=self,
@@ -8974,6 +8994,9 @@ class NeuronModelRunner(
                 self._on_device_logits if max_num_logprobs is not None else None
             ),
             max_num_logprobs=max_num_logprobs,
+            draft_confidences=(
+                async_draft_conf if isinstance(async_draft_conf, torch.Tensor) else None
+            ),
         )
         # Bound in-flight partial-prefill device outputs (e.g. 80 MiB DSpark
         # aux_hidden_states per chunk) to depth 2 across all ranks: drain chunk
@@ -11533,6 +11556,14 @@ class NeuronModelRunner(
             pooler_output=[None] * len(self.input_batch.req_ids),
             kv_connector_output=kv_connector_output,
         )
+        sync_draft_conf = getattr(self, "_last_draft_confidences", None)
+        self._last_draft_confidences = None
+        if sync_draft_conf is not None:
+            model_runner_output.draft_confidences = {
+                rid: sync_draft_conf[i]
+                for i, rid in enumerate(model_runner_output.req_ids)
+                if i < len(sync_draft_conf)
+            }
 
         # Update batch state with sampled tokens
         self._update_batch_state_with_samples(model_runner_output.sampled_token_ids)
@@ -12184,7 +12215,15 @@ class NeuronModelRunner(
         # contiguous flatten. ``drafts_only`` is ``[bs, num_spec]`` (drafts
         # only, contiguous), used by the rejection sampler. In sync mode,
         # only ``drafts_only`` is needed by the scheduler.
+        draft_conf = getattr(self.drafter, "last_draft_confidences", None)
+        if hasattr(self.drafter, "last_draft_confidences"):
+            self.drafter.last_draft_confidences = None
         if not self.use_async_scheduling:
+            self._last_draft_confidences = (
+                draft_conf.cpu().float().tolist()
+                if isinstance(draft_conf, torch.Tensor)
+                else None
+            )
             return drafts_only.cpu()
 
         # Stash the drafts-only tensor for the next step's runner to feed
@@ -12192,6 +12231,9 @@ class NeuronModelRunner(
         # bonus column off (which produces a non-contiguous view that
         # ``.contiguous()`` cannot resolve on Neuron device).
         self._futures_drafts_only = drafts_only
+        self._last_draft_confidences = (
+            draft_conf if isinstance(draft_conf, torch.Tensor) else None
+        )
         return draft_token_ids
 
     # ------------------------------------------------------------------------

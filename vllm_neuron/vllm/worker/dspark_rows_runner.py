@@ -83,24 +83,30 @@ class DSparkRowsRunnerMixin:
         if int(drafts.max()) > self._rows_k():
             return None
         block_rows = dspark_rows.is_block_rows_enabled()
+        share_pad = dspark_rows.is_share_pad_enabled()
+        n_live = len(drafts)
+        pad_slots = padded_num_reqs - n_live
+        pad_rows = (1 if pad_slots > 0 else 0) if share_pad else pad_slots
+        need_rows = n_live + int(drafts.sum()) + pad_rows
         if block_rows:
             graph = None
             block_width = 1
-            pad_slots = padded_num_reqs - len(drafts)
             for g in graphs:
                 s = dspark_rows.block_verify_width(padded_num_reqs, g)
                 b_blocks = g // s
-                pad_blocks = (pad_slots + s - 1) // s if pad_slots > 0 else 0
+                pad_blocks = (1 if pad_slots > 0 else 0) if share_pad else (
+                    (pad_slots + s - 1) // s if pad_slots > 0 else 0
+                )
                 need_blocks = sum((int(d) + 1 + s - 1) // s for d in drafts)
                 if need_blocks + pad_blocks <= b_blocks:
                     graph = g
                     block_width = s
                     break
             if graph is None:
-                graph = dspark_rows.graph_rows_for(padded_num_reqs + int(drafts.sum()), graphs)
+                graph = dspark_rows.graph_rows_for(need_rows, graphs)
                 block_width = 1
         else:
-            graph = dspark_rows.graph_rows_for(padded_num_reqs + int(drafts.sum()), graphs)
+            graph = dspark_rows.graph_rows_for(need_rows, graphs)
             block_width = 1
         if graph is None:
             raise RuntimeError(
@@ -112,18 +118,26 @@ class DSparkRowsRunnerMixin:
             store = getattr(self, "_row_layout_cache", None)
             if store is None:
                 store = self._row_layout_cache = {}
-            key = (padded_num_reqs, graph, block_width, tuple(drafts_list))
+            key = (padded_num_reqs, graph, block_width, share_pad, tuple(drafts_list))
             layout = store.get(key)
             if layout is None:
                 if len(store) >= _ROW_REQ_CACHE_LIMIT:
                     store.clear()
                 layout = store[key] = dspark_rows.build_layout(
-                    drafts_list, padded_num_reqs, graph, block_width=block_width
+                    drafts_list,
+                    padded_num_reqs,
+                    graph,
+                    block_width=block_width,
+                    share_pad_row=share_pad,
                 )
             self._rows_step = layout
         else:
             self._rows_step = dspark_rows.build_layout(
-                drafts_list, padded_num_reqs, graph, block_width=block_width
+                drafts_list,
+                padded_num_reqs,
+                graph,
+                block_width=block_width,
+                share_pad_row=share_pad,
             )
         return self._rows_step
 
@@ -300,6 +314,8 @@ class DSparkRowsRunnerMixin:
             str(device),
             layout.graph_rows,
             layout.padded_reqs,
+            layout.block_width,
+            layout.share_pad_row,
             self._rows_k(),
             layout.num_draft.tobytes(),
         )
@@ -326,6 +342,8 @@ class DSparkRowsRunnerMixin:
             str(device),
             layout.graph_rows,
             layout.padded_reqs,
+            layout.block_width,
+            layout.share_pad_row,
             layout.num_draft.tobytes(),
         )
         entry = store.get(key)
@@ -359,7 +377,13 @@ class DSparkRowsRunnerMixin:
 
     def _rows_graph_pairs(self, buckets, max_num_seqs: int) -> list[tuple[int, int]]:
         """Every (request bucket, graph rows) a verify step can reach: what the warm-up compiles."""
-        return dspark_rows.reachable_graphs(self._rows_k(), self._rows_graphs_cfg(), buckets, max_num_seqs)
+        return dspark_rows.reachable_graphs(
+            self._rows_k(),
+            self._rows_graphs_cfg(),
+            buckets,
+            max_num_seqs,
+            share_pad_row=dspark_rows.is_share_pad_enabled(),
+        )
 
     def _rows_graphs_for_bucket(self, batch_size: int) -> list[int]:
         """The verify graphs (row counts) a request bucket can reach; [] for a bucket that never holds a draft."""
@@ -391,7 +415,13 @@ class DSparkRowsRunnerMixin:
             else 1
         )
         layout = (
-            dspark_rows.build_layout([0] * batch_size, batch_size, variant.draft_tokens, block_width=bw)
+            dspark_rows.build_layout(
+                [0] * batch_size,
+                batch_size,
+                variant.draft_tokens,
+                block_width=bw,
+                share_pad_row=dspark_rows.is_share_pad_enabled(),
+            )
             if variant.spec_rows
             else None
         )

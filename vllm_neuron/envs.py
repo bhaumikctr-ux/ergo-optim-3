@@ -220,6 +220,17 @@ if TYPE_CHECKING:
     # graph for each. The scheduler shares the rows among the running requests each step instead of every request
     # drafting K. Empty = off (bucket x (K + 1) rows). Replaces VLLM_NEURON_DSPARK_K_TABLE (the two do not combine).
     VLLM_NEURON_DSPARK_ROWS: str = ""
+    # 1 = under VLLM_NEURON_DSPARK_ROWS, all padding request slots (padded_reqs - n) share a single dummy padding
+    # row at graph_rows - 1 instead of reserving padded_reqs - n separate anchor rows, reclaiming up to
+    # padded_reqs - n - 1 live draft rows per step (zero extra NEFFs). Default 0 preserves upstream layout.
+    VLLM_NEURON_DSPARK_ROWS_SHARE_PAD: int = 0
+    # 1 = load and run DSpark's shipped confidence_head.proj to allocate VLLM_NEURON_DSPARK_ROWS verify rows
+    # by P90-ITL-weighted marginal survival probability and cost-reward graph downshifting (CoRe-Draft).
+    # Default 0 skips loading confidence_head and uses upstream uniform row sharing.
+    VLLM_NEURON_DSPARK_CONFIDENCE_ADAPTIVE: int = 0
+    # Minimum cumulative survival probability to retain a tail draft token under
+    # VLLM_NEURON_DSPARK_CONFIDENCE_ADAPTIVE=1 (default 0.15).
+    VLLM_NEURON_DSPARK_CONF_MIN_PROB: float = 0.15
     # Speculation off above this context length (tokens; 0 = no limit): when the
     # longest sequence in the batch reaches it, the batch decodes one token per
     # step, as near max_model_len. For comparing verify cost at long contexts.
@@ -491,6 +502,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_NEURON_DSPARK_K_TABLE": lambda: os.getenv("VLLM_NEURON_DSPARK_K_TABLE", "").strip(),
     "VLLM_NEURON_DSPARK_ROWS": lambda: os.getenv("VLLM_NEURON_DSPARK_ROWS", "").strip(),
+    "VLLM_NEURON_DSPARK_ROWS_SHARE_PAD": lambda: int(
+        os.getenv("VLLM_NEURON_DSPARK_ROWS_SHARE_PAD", "0")
+    ),
+    "VLLM_NEURON_DSPARK_CONFIDENCE_ADAPTIVE": lambda: int(
+        os.getenv("VLLM_NEURON_DSPARK_CONFIDENCE_ADAPTIVE", "0")
+    ),
+    "VLLM_NEURON_DSPARK_CONF_MIN_PROB": lambda: float(
+        os.getenv("VLLM_NEURON_DSPARK_CONF_MIN_PROB", "0.15")
+    ),
     "VLLM_NEURON_SPEC_MAX_CONTEXT": lambda: int(
         os.getenv("VLLM_NEURON_SPEC_MAX_CONTEXT", "0")
     ),
