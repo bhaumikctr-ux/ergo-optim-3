@@ -7162,7 +7162,14 @@ class NeuronModelRunner(
 
             # Create synthetic spec_decode_metadata to match inference kwargs
             if rows_graph is not None:
-                rows_layout = dspark_rows.build_layout([0] * batch_size, batch_size, rows_graph)
+                bw = (
+                    dspark_rows.block_verify_width(batch_size, rows_graph)
+                    if dspark_rows.is_block_rows_enabled()
+                    else 1
+                )
+                rows_layout = dspark_rows.build_layout(
+                    [0] * batch_size, batch_size, rows_graph, block_width=bw
+                )
                 num_tokens = rows_graph
                 spec_decode_metadata = self._rows_spec_metadata(
                     rows_layout, torch.ones(batch_size, dtype=torch.int32)

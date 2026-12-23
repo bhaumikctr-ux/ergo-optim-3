@@ -138,15 +138,19 @@ _DIAG_SKIP_KV_WRITE = _diag_skip_kv_write()
 
 
 def verify_attn_mode() -> str:
-    """How the DCP global layers run a speculative verify block: ``rows`` (default) or ``block``.
+    """How the DCP global layers run a speculative verify block: ``rows`` (default), ``block``, or ``block_rows``.
 
     ``rows``: B x S one-token rows, every row reads the whole local KV of its request.
-    ``block``: B requests of S query tokens, one KV read and one merge per request (K01). Read at trace time;
-    set ``VLLM_NEURON_ERGO_VERIFY_ATTN=block`` to switch it on once it has run on a device.
+    ``block``: B requests of S query tokens, one KV read and one merge per request (K01; non-``DSPARK_ROWS``).
+    ``block_rows``: ``VLLM_NEURON_DSPARK_ROWS`` verify steps grouped into fixed-``S`` (2/4/8) request blocks on the
+    DCP global layers so every ``S`` tokens of a request share one KV read and one DCP all-to-all merge while
+    compiling zero extra NEFFs. Read at trace time.
     """
     mode = os.environ.get("VLLM_NEURON_ERGO_VERIFY_ATTN", "rows")
-    if mode not in ("rows", "block"):
-        raise ValueError(f"VLLM_NEURON_ERGO_VERIFY_ATTN must be 'rows' or 'block', got {mode!r}")
+    if mode not in ("rows", "block", "block_rows"):
+        raise ValueError(
+            f"VLLM_NEURON_ERGO_VERIFY_ATTN must be 'rows', 'block', or 'block_rows', got {mode!r}"
+        )
     return mode
 
 
@@ -923,14 +927,36 @@ class ErgoAttention(nn.Module):
         # slot of each row.
         row_req = md.get("verify_row_req")
         B = block_table.shape[0]
+        orig_B = B
         tokens, hidden = hidden_states.shape
         swa_off = md.get("swa_kv_pos_offset")
-        if row_req is not None:  # every row is a one-token row with its request's table (and window offset)
-            row_idx = row_req.to(torch.int64)
-            block_table = self._verify_rows_table(attn_metadata, block_table, 1, row_req)
-            if swa_off is not None:
-                swa_off = swa_off.index_select(0, row_idx)
-            B = tokens
+        block_rows_s = 1
+        if (
+            row_req is not None
+            and verify_attn_mode() == "block_rows"
+            and self.dcp_size >= _BLOCK_VERIFY_MIN_DCP
+        ):
+            from vllm_neuron.vllm.spec_decode import dspark_rows as _dspark_rows
+
+            cand_s = _dspark_rows.block_verify_width(orig_B, tokens)
+            if 2 <= cand_s <= _BLOCK_VERIFY_MAX_S:
+                block_rows_s = cand_s
+
+        if row_req is not None:
+            if block_rows_s > 1:
+                # Grouped block verify for VLLM_NEURON_DSPARK_ROWS on DCP global layers:
+                # every block_rows_s consecutive rows belong to the same request slot (row_req[::S]),
+                # so each S-token block shares one KV cache read and one DCP all-to-all merge.
+                block_req = row_req[::block_rows_s].to(torch.int64)
+                block_table = self._verify_rows_table(attn_metadata, block_table, 1, block_req)
+                B = tokens // block_rows_s
+            else:
+                # every row is a one-token row with its request's table (and window offset)
+                row_idx = row_req.to(torch.int64)
+                block_table = self._verify_rows_table(attn_metadata, block_table, 1, row_req)
+                if swa_off is not None:
+                    swa_off = swa_off.index_select(0, row_idx)
+                B = tokens
         S = tokens // B
         assert tokens == B * S
         if self.fp8_packed and self.dcp_size == 1:
@@ -949,14 +975,17 @@ class ErgoAttention(nn.Module):
         # position and its request's block table. All rows' K/V go to the cache
         # first, so row j reads rows 0..j-1 of its block as prior tokens.
         #
-        # K01: with VLLM_NEURON_ERGO_VERIFY_ATTN=block the block stays B requests of S tokens (S <= 8): one call
-        # reads each request's KV once and merges once, instead of S times. The block's K/V are still written
-        # first, so a later token reads the earlier ones from the cache exactly as a row does.
+        # K01: with VLLM_NEURON_ERGO_VERIFY_ATTN=block (or block_rows for DSPARK_ROWS), the block stays
+        # B requests/groups of S tokens (S <= 8): one call reads each group's KV once and merges once,
+        # instead of S times. The block's K/V are still written first, so a later token (including a
+        # second block of the same request) reads all earlier tokens from the cache.
         verify = (self.dcp_size > 1 and S > 1) or row_req is not None
         block = (
             verify
-            and row_req is None
-            and verify_attn_mode() == "block"
+            and (
+                (row_req is None and verify_attn_mode() == "block")
+                or block_rows_s > 1
+            )
             and S <= _BLOCK_VERIFY_MAX_S
             and self.dcp_size >= _BLOCK_VERIFY_MIN_DCP
         )

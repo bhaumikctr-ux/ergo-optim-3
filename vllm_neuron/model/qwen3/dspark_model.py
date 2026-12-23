@@ -702,6 +702,12 @@ class DSparkQwen3ForCausalLM(DFlashQwen3ForCausalLM):
             & (target_positions < req_anchor)
             & (target_positions >= req_anchor - backbone.ring_len)
         )
+        if raw_sampled_token_ids.shape[1] > 1:
+            # Verify steps with block-aligned row layouts (VLLM_NEURON_ERGO_VERIFY_ATTN=block_rows)
+            # may contain intra-block gap rows between requests. A request's live rows lie strictly
+            # within [last_token_indices[q] - cur_num_draft_tokens[q], last_token_indices[q]].
+            req_start = last_token_indices[ctx_req] - cur_num_draft_tokens[ctx_req].to(last_token_indices.dtype)
+            keep = keep & (rows >= req_start)
         scratch = torch.full_like(ctx_req, backbone.scratch_slot)
         ctx_slots = torch.where(keep, ring_slots.to(ctx_req.dtype)[ctx_req], scratch)
         backbone.write_context_kv_to_ring(

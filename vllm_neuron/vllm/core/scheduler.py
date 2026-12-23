@@ -3924,7 +3924,12 @@ class NeuronScheduler(Scheduler):
             keys.append((0 if whole else (1 if drafted_at < 0 else 2), drafted_at, i))
         rank = sorted(range(len(running)), key=keys.__getitem__)
         plan = dspark_rows.plan_step(
-            avail, self.num_spec_tokens, self._rows_graphs, self.num_seqs_buckets, rank
+            avail,
+            self.num_spec_tokens,
+            self._rows_graphs,
+            self.num_seqs_buckets,
+            rank,
+            block_aligned=dspark_rows.is_block_rows_enabled(),
         )
         drafts = plan.drafts if plan is not None else (0,) * len(running)
         self._rows_cut = []

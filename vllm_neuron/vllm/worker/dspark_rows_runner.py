@@ -82,7 +82,26 @@ class DSparkRowsRunnerMixin:
         drafts = np.maximum(np.asarray(actual_num_tokens, dtype=np.int64) - 1, 0)
         if int(drafts.max()) > self._rows_k():
             return None
-        graph = dspark_rows.graph_rows_for(padded_num_reqs + int(drafts.sum()), graphs)
+        block_rows = dspark_rows.is_block_rows_enabled()
+        if block_rows:
+            graph = None
+            block_width = 1
+            pad_slots = padded_num_reqs - len(drafts)
+            for g in graphs:
+                s = dspark_rows.block_verify_width(padded_num_reqs, g)
+                b_blocks = g // s
+                pad_blocks = (pad_slots + s - 1) // s if pad_slots > 0 else 0
+                need_blocks = sum((int(d) + 1 + s - 1) // s for d in drafts)
+                if need_blocks + pad_blocks <= b_blocks:
+                    graph = g
+                    block_width = s
+                    break
+            if graph is None:
+                graph = dspark_rows.graph_rows_for(padded_num_reqs + int(drafts.sum()), graphs)
+                block_width = 1
+        else:
+            graph = dspark_rows.graph_rows_for(padded_num_reqs + int(drafts.sum()), graphs)
+            block_width = 1
         if graph is None:
             raise RuntimeError(
                 f"A verify step of {padded_num_reqs} request slots and {int(drafts.sum())} drafts needs more rows "
@@ -93,23 +112,33 @@ class DSparkRowsRunnerMixin:
             store = getattr(self, "_row_layout_cache", None)
             if store is None:
                 store = self._row_layout_cache = {}
-            key = (padded_num_reqs, graph, tuple(drafts_list))
+            key = (padded_num_reqs, graph, block_width, tuple(drafts_list))
             layout = store.get(key)
             if layout is None:
                 if len(store) >= _ROW_REQ_CACHE_LIMIT:
                     store.clear()
                 layout = store[key] = dspark_rows.build_layout(
-                    drafts_list, padded_num_reqs, graph
+                    drafts_list, padded_num_reqs, graph, block_width=block_width
                 )
             self._rows_step = layout
         else:
-            self._rows_step = dspark_rows.build_layout(drafts_list, padded_num_reqs, graph)
+            self._rows_step = dspark_rows.build_layout(
+                drafts_list, padded_num_reqs, graph, block_width=block_width
+            )
         return self._rows_step
 
     def _rows_pad_slot_mapping(self, layout: dspark_rows.RowLayout, null_block_id: int) -> int:
-        """Send the rows after the live ones to the null block; returns the rows of the graph."""
+        """Send gap and trailing padding rows to the null block; returns the rows of the graph."""
+        if layout.is_contiguous:
+            for block_table in self.input_batch.block_table.block_tables:
+                block_table.slot_mapping.np[layout.live_rows : layout.graph_rows] = null_block_id
+            return layout.graph_rows
+        assert layout.live_row_indices is not None
         for block_table in self.input_batch.block_table.block_tables:
-            block_table.slot_mapping.np[layout.live_rows : layout.graph_rows] = null_block_id
+            arr = block_table.slot_mapping.np
+            live_vals = arr[: layout.live_rows].copy()
+            arr[: layout.graph_rows] = null_block_id
+            arr[layout.live_row_indices] = live_vals
         return layout.graph_rows
 
     def _rows_spec_metadata(
@@ -119,8 +148,21 @@ class DSparkRowsRunnerMixin:
         total = int(layout.num_draft.sum())
         draft_ids = torch.zeros(layout.target.shape[0], dtype=input_ids.dtype)
         if total:
-            target = torch.from_numpy(layout.target[:total])
-            draft_ids[:total] = input_ids[target + 1]
+            if layout.is_contiguous:
+                target = torch.from_numpy(layout.target[:total])
+                draft_ids[:total] = input_ids[target + 1]
+            else:
+                # input_ids is still compact [live_rows] here; scatter to layout rows first or index compactly.
+                compact_idx = []
+                cur = 0
+                for d in layout.num_draft:
+                    di = int(d)
+                    if di > 0:
+                        compact_idx.extend(range(cur + 1, cur + 1 + di))
+                    cur += di + 1
+                    if cur >= layout.live_rows:
+                        break
+                draft_ids[:total] = input_ids[torch.tensor(compact_idx, dtype=torch.long)]
         md = SpecDecodeMetadata(
             draft_token_ids=draft_ids,
             num_draft_tokens=layout.num_draft.tolist(),
@@ -142,16 +184,35 @@ class DSparkRowsRunnerMixin:
         positions: torch.Tensor,
         rotary_position_ids: torch.Tensor | None,
     ):
-        """Pad the token tensors with zero rows up to the graph's row count."""
-        pad = layout.graph_rows - input_ids.shape[0]
-        if pad > 0:
-            input_ids = torch.cat([input_ids, torch.zeros(pad, dtype=input_ids.dtype)])
-            positions = torch.cat([positions, torch.zeros(pad, dtype=positions.dtype)])
-            if rotary_position_ids is not None:
-                rotary_position_ids = torch.cat(
-                    [rotary_position_ids, torch.zeros(3, pad, dtype=rotary_position_ids.dtype)], dim=1
-                )
-        return input_ids, positions, rotary_position_ids
+        """Pad (and for gapped block_rows layouts, scatter) token tensors up to the graph's row count."""
+        if layout.is_contiguous:
+            pad = layout.graph_rows - input_ids.shape[0]
+            if pad > 0:
+                input_ids = torch.cat([input_ids, torch.zeros(pad, dtype=input_ids.dtype)])
+                positions = torch.cat([positions, torch.zeros(pad, dtype=positions.dtype)])
+                if rotary_position_ids is not None:
+                    rotary_position_ids = torch.cat(
+                        [rotary_position_ids, torch.zeros(3, pad, dtype=rotary_position_ids.dtype)], dim=1
+                    )
+            return input_ids, positions, rotary_position_ids
+        assert layout.live_row_indices is not None
+        live_idx = torch.from_numpy(layout.live_row_indices)
+        out_ids = torch.zeros(layout.graph_rows, dtype=input_ids.dtype)
+        out_pos = torch.zeros(layout.graph_rows, dtype=positions.dtype)
+        out_ids[live_idx] = input_ids[: layout.live_rows]
+        out_pos[live_idx] = positions[: layout.live_rows]
+        if layout.gap_prev_row is not None and layout.gap_pos_offset is not None:
+            gap_mask = layout.gap_prev_row >= 0
+            if np.any(gap_mask):
+                gap_rows = torch.from_numpy(np.nonzero(gap_mask)[0])
+                prev_rows = torch.from_numpy(layout.gap_prev_row[gap_mask])
+                offsets = torch.from_numpy(layout.gap_pos_offset[gap_mask]).to(out_pos.dtype)
+                out_pos[gap_rows] = out_pos[prev_rows] + offsets
+        if rotary_position_ids is not None:
+            out_rot = torch.zeros(3, layout.graph_rows, dtype=rotary_position_ids.dtype)
+            out_rot[:, live_idx] = rotary_position_ids[:, : layout.live_rows]
+            rotary_position_ids = out_rot
+        return out_ids, out_pos, rotary_position_ids
 
     def _rows_row_req_tensor(self, layout: dspark_rows.RowLayout, device) -> torch.Tensor:
         """One new tensor for each KV cache group: the compiled graph refuses a tensor that appears twice."""
@@ -188,9 +249,13 @@ class DSparkRowsRunnerMixin:
         return tensor
 
     def _rows_valid_mask_tensor(self, layout: dspark_rows.RowLayout, device) -> torch.Tensor:
-        """Boolean mask ``[graph_rows]``: True for live rows ``[0 : live_rows]``, False for padding rows."""
+        """Boolean mask ``[graph_rows]``: True for live rows, False for gap and padding rows."""
         mask = np.zeros(layout.graph_rows, dtype=np.bool_)
-        mask[: layout.live_rows] = True
+        if layout.is_contiguous:
+            mask[: layout.live_rows] = True
+        else:
+            assert layout.live_row_indices is not None
+            mask[layout.live_row_indices] = True
         return torch.from_numpy(mask).to(device)
 
     def _rows_valid_mask_for(
@@ -205,7 +270,14 @@ class DSparkRowsRunnerMixin:
         store = getattr(self, "_row_valid_mask_cache", None)
         if store is None:
             store = self._row_valid_mask_cache = {}
-        key = (group_id, str(device), layout.graph_rows, layout.live_rows)
+        key = (
+            group_id,
+            str(device),
+            layout.graph_rows,
+            layout.live_rows,
+            layout.block_width,
+            None if layout.is_contiguous else layout.live_row_indices.tobytes(),
+        )
         tensor = store.get(key)
         if tensor is None:
             if len(store) >= _ROW_REQ_CACHE_LIMIT:
@@ -313,8 +385,15 @@ class DSparkRowsRunnerMixin:
         self, variant: RowsVariant, batch_size: int, ctx_bucket: int | None, device=None
     ) -> dict:
         """The attention metadata the drafter's graph of ``variant`` is built with."""
+        bw = (
+            dspark_rows.block_verify_width(batch_size, variant.draft_tokens)
+            if variant.spec_rows and dspark_rows.is_block_rows_enabled()
+            else 1
+        )
         layout = (
-            dspark_rows.build_layout([0] * batch_size, batch_size, variant.draft_tokens) if variant.spec_rows else None
+            dspark_rows.build_layout([0] * batch_size, batch_size, variant.draft_tokens, block_width=bw)
+            if variant.spec_rows
+            else None
         )
         return self._build_warmup_attention_metadata(
             num_tokens=variant.draft_tokens,

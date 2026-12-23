@@ -191,6 +191,10 @@ if TYPE_CHECKING:
     # 1 = NKI ring attention kernel (reads the ring in place and visits only the ring rows a request has
     # filled). Same math on the same BF16 ring.
     VLLM_NEURON_DSPARK_RING_KERNEL: int = 0
+    # 1 = split DSpark NKI ring attention tiles across both LNC=2 NeuronCores (even/odd tiles + SBUF sendrecv
+    # online-softmax merge) instead of running both cores redundantly. Requires VLLM_NEURON_DSPARK_RING_KERNEL=1
+    # and LNC=2. Default 0 preserves the existing single-core-write kernel.
+    VLLM_NEURON_DSPARK_RING_LNC2: int = 0
     # 1 = each ring slot lives on one group of ranks instead of all of them. With more ranks than draft KV heads
     # (64 ranks, 8 heads) every KV head is replicated on ranks / heads = 8 ranks, and so was its whole ring. Now a
     # slot's ring is on one rank of the 8, which computes all 8 query heads of its KV head for the requests it holds:
@@ -456,6 +460,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_NEURON_DSPARK_RING_KERNEL": lambda: int(
         os.getenv("VLLM_NEURON_DSPARK_RING_KERNEL", "0")
+    ),
+    "VLLM_NEURON_DSPARK_RING_LNC2": lambda: int(
+        os.getenv("VLLM_NEURON_DSPARK_RING_LNC2", "0")
     ),
     "VLLM_NEURON_DSPARK_GROUP_RING": lambda: int(
         os.getenv("VLLM_NEURON_DSPARK_GROUP_RING", "0")
