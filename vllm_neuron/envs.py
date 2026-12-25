@@ -230,6 +230,11 @@ if TYPE_CHECKING:
     # 1 = map all padding slots in a VLLM_NEURON_DSPARK_ROWS verify graph to one shared tail padding row
     # (graph_rows - 1), reclaiming up to (padded_reqs - n_running - 1) draft rows per step. Default 0.
     VLLM_NEURON_DSPARK_ROWS_SHARE_PAD: int = 0
+    # 1 = skip compiling/warming the separate no-spec (plain 1-tok/req) decode NEFF for any
+    # request bucket covered by VLLM_NEURON_DSPARK_ROWS verify graphs, and route 0-draft decode
+    # steps through the smallest warmed row graph instead (reclaims ~100-155 MiB HBM per decode
+    # target; plain-only buckets with bucket >= max(rows) keep their no-spec NEFF). Default 0.
+    VLLM_NEURON_DSPARK_ROWS_SKIP_NO_SPEC: int = 0
     # 1 = enable DSpark's shipped confidence_head.proj and CoRe-Draft confidence-adaptive verify row/graph
     # allocation with P90-ITL priority weighting under VLLM_NEURON_DSPARK_ROWS. Default 0.
     VLLM_NEURON_DSPARK_CONFIDENCE_ADAPTIVE: int = 0
@@ -509,6 +514,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_NEURON_DSPARK_ROWS": lambda: os.getenv("VLLM_NEURON_DSPARK_ROWS", "").strip(),
     "VLLM_NEURON_DSPARK_ROWS_SHARE_PAD": lambda: int(
         os.getenv("VLLM_NEURON_DSPARK_ROWS_SHARE_PAD", "0")
+    ),
+    "VLLM_NEURON_DSPARK_ROWS_SKIP_NO_SPEC": lambda: int(
+        os.getenv("VLLM_NEURON_DSPARK_ROWS_SKIP_NO_SPEC", "0")
     ),
     "VLLM_NEURON_DSPARK_CONFIDENCE_ADAPTIVE": lambda: int(
         os.getenv("VLLM_NEURON_DSPARK_CONFIDENCE_ADAPTIVE", "0")
