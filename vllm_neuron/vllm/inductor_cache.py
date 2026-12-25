@@ -413,8 +413,16 @@ def build_fingerprint_inputs(
         switches["DSPARK_NUM_SPECULATIVE_TOKENS"] = str(spec.num_speculative_tokens)
     if os.environ.get("VLLM_NEURON_DSPARK_ROWS_SHARE_PAD", "0").strip() == "1" and getattr(spec, "method", None) == "dspark":
         switches["VLLM_NEURON_DSPARK_ROWS_SHARE_PAD"] = "1"
+    if os.environ.get("VLLM_NEURON_DSPARK_ROWS_SKIP_NO_SPEC", "0").strip() == "1" and getattr(spec, "method", None) == "dspark":
+        switches["VLLM_NEURON_DSPARK_ROWS_SKIP_NO_SPEC"] = "1"
     if os.environ.get("VLLM_NEURON_DSPARK_CONFIDENCE_ADAPTIVE", "0").strip() == "1" and getattr(spec, "method", None) == "dspark":
         switches["VLLM_NEURON_DSPARK_CONFIDENCE_ADAPTIVE"] = "1"
+    if os.environ.get("VLLM_NEURON_DSPARK_RING_KERNEL", "0").strip() == "1" and getattr(spec, "method", None) == "dspark":
+        switches["VLLM_NEURON_DSPARK_RING_KERNEL"] = "1"
+    if os.environ.get("VLLM_NEURON_DSPARK_GROUP_RING", "0").strip() == "1" and getattr(spec, "method", None) == "dspark":
+        switches["VLLM_NEURON_DSPARK_GROUP_RING"] = "1"
+    if os.environ.get("VLLM_NEURON_DSPARK_WINDOW", "").strip() and getattr(spec, "method", None) == "dspark":
+        switches["VLLM_NEURON_DSPARK_WINDOW"] = os.environ["VLLM_NEURON_DSPARK_WINDOW"].strip()
     if os.environ.get("VLLM_NEURON_DSPARK_RING_LNC2", "0").strip() == "1" and getattr(spec, "method", None) == "dspark":
         switches["VLLM_NEURON_DSPARK_RING_LNC2"] = "1"
     if (

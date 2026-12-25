@@ -2457,7 +2457,8 @@ class NeuronWorker(WorkerBase):
                             self._build_trace_job(
                                 kwargs,
                                 native_compile_only=native_compile_only,
-                                graph_type="decode",
+                                # Verify row graphs run on self.model directly (not _plain_decode_forward).
+                                graph_type=None,
                             )
                         )
             else:
@@ -2476,7 +2477,10 @@ class NeuronWorker(WorkerBase):
                         graph_type="decode",
                     )
                 )
-            if spec_decode_enabled:
+            skip_no_spec = rows_on and self.model_runner._rows_skip_no_spec_for(
+                batch_size
+            )
+            if spec_decode_enabled and not skip_no_spec:
                 # Target model decode WITHOUT spec decode — separate
                 # cache key, different decode_token_threshold.
                 kwargs_no_spec = self.model_runner._build_decode_synthetic_inputs(

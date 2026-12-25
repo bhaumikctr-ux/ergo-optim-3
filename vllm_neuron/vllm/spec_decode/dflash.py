@@ -598,7 +598,9 @@ class DFlashProposer:
         )
         compile_kwargs: dict = {"fullgraph": fullgraph_enabled}
         if compile_options is not None:
-            compile_kwargs["options"] = compile_options
+            # torch.compile pops guard_filter_fn from options in-place; copy so
+            # self.compile_kwargs retains it for redecorate_compiled_model().
+            compile_kwargs["options"] = dict(compile_options)
 
         if eager_mode or cpu_mode or debug_mode or skip_graph_capture_backend:
             logger.debug(
@@ -607,16 +609,22 @@ class DFlashProposer:
             )
             self.capture_backend_model = None
         else:
+            capture_kwargs = dict(compile_kwargs)
+            if "options" in capture_kwargs:
+                capture_kwargs["options"] = dict(capture_kwargs["options"])
             self.capture_backend_model = torch.compile(
                 self.model,
                 backend="neuron_libtorch_graph_capture",
-                **compile_kwargs,
+                **capture_kwargs,
             )
 
         logger.info("Compiling DFlash draft model with %s", compile_backend)
         # Kept so the runner can wrap the draft model again after the package flush.
         self.compile_kwargs = {"backend": compile_backend, **compile_kwargs}
-        return torch.compile(self.model, **self.compile_kwargs)
+        run_kwargs = dict(self.compile_kwargs)
+        if "options" in run_kwargs:
+            run_kwargs["options"] = dict(run_kwargs["options"])
+        return torch.compile(self.model, **run_kwargs)
 
     def get_target_aux_hidden_state_layers(self) -> tuple[int, ...]:
         """Return target layers that the DFlash drafter consumes.

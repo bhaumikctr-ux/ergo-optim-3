@@ -2016,9 +2016,19 @@ class NeuronModelRunner(
                 encoder_capture.register_clear_hook(fresh_encoder)
         drafter = getattr(self, "drafter", None)
         if drafter is not None:
+            from vllm_neuron.envs import get_precompile_guard_filter_fn
+
+            draft_kwargs = dict(drafter.compile_kwargs)
+            draft_opts = dict(draft_kwargs.get("options") or {})
+            if "guard_filter_fn" not in draft_opts:
+                guard_filter_fn = get_precompile_guard_filter_fn()
+                if guard_filter_fn is not None:
+                    draft_opts["guard_filter_fn"] = guard_filter_fn
+            if draft_opts:
+                draft_kwargs["options"] = draft_opts
             drafter.model = torch.compile(
                 getattr(drafter.model, "_orig_mod", drafter.model),
-                **drafter.compile_kwargs,
+                **draft_kwargs,
             )
             draft_capture = getattr(self, "_draft_tensor_capture", None)
             if draft_capture is not None:
@@ -4810,6 +4820,12 @@ class NeuronModelRunner(
             padded_num_reqs,
             bool(scheduler_output.scheduled_spec_decode_tokens),
             packed_step or bool(padding_map),
+            is_decode=bool(
+                max_num_scheduled_tokens_padded <= 1
+                and not packed_step
+                and not padding_map
+                and self._is_decode()
+            ),
         )
 
         # Apply decode batch padding to slot_mapping if needed
@@ -4864,8 +4880,12 @@ class NeuronModelRunner(
             ),
         )
 
-        # Spec decoding
-        use_spec_decode = len(scheduler_output.scheduled_spec_decode_tokens) > 0
+        # Spec decoding (also true for 0-draft decode steps routed onto a rows graph
+        # when VLLM_NEURON_DSPARK_ROWS_SKIP_NO_SPEC=1).
+        use_spec_decode = (
+            len(scheduler_output.scheduled_spec_decode_tokens) > 0
+            or rows_layout is not None
+        )
         if not use_spec_decode:
             # Only sample logits for the last token of each request
             # Since padding was applied, we need to compute indices based on padded cumsum
@@ -7499,81 +7519,92 @@ class NeuronModelRunner(
         )
         # VLLM_NEURON_DSPARK_ROWS: the verify graphs are the row graphs (captured below).
         rows_on = spec_decode_enabled and bool(self._rows_graphs_cfg())
-        kwargs = self._build_decode_synthetic_inputs(
-            batch_size,
-            context_len,
-            spec_decode_enabled=spec_decode_enabled and not rows_on,
-            decode_token_threshold=1 if rows_on else None,
-            ctx_bucket=ctx_bucket,
-            device=device,
-            compiled_graph_input=True,
-        )
-        # When spec is disabled this first capture is the plain single-token
-        # decode graph, so route it through the decode compile variant (the
-        # per-phase optlevel override). This site never captures the
-        # jump-forward graph. So no JF guard is needed here. When spec is
-        # enabled it is the draft-length target graph and must use the shared
-        # capture backend. The plain decode graph is captured separately below.
-        if self.lora_enabled:
-            kwargs["adapter_ids"] = (
-                torch.arange(
-                    kwargs["input_ids"].shape[0], dtype=torch.int64, device=self.device
-                )
-                % 2
-            )
-        try:
-            if not spec_decode_enabled or rows_on:
-                with self._plain_decode_capture() as plain_decode_capture:
-                    _ = plain_decode_capture(**kwargs)
-            else:
-                # TODO(compiler-args): this is the spec-verify (draft-length
-                # target) graph. To tune its arguments, wrap this call with
-                # scoped_compiler_args(self.resolve_graph_compiler_args(
-                # "spec_verify")) and add a branch in the model
-                # compiler_args_for.
-                _ = self.capture_backend_model(**kwargs)
-        except CaptureComplete:
-            logger.debug(
-                "Graph capture for decode completed: batch size=%s", batch_size
-            )
-
-        if spec_decode_enabled:
-            # === Target model decode WITHOUT spec decode ===
-            logger.debug(
-                "Target model decode graph capture WITH spec decode completed: batch size=%s",
+        skip_no_spec = rows_on and self._rows_skip_no_spec_for(batch_size)
+        if skip_no_spec:
+            logger.info(
+                "Skipping plain no_spec decode graph capture for batch_size=%d "
+                "(VLLM_NEURON_DSPARK_ROWS_SKIP_NO_SPEC=1; 0-draft decode reuses verify row graphs).",
                 batch_size,
             )
+        else:
             kwargs = self._build_decode_synthetic_inputs(
                 batch_size,
                 context_len,
-                spec_decode_enabled=False,
-                decode_token_threshold=1,
+                spec_decode_enabled=spec_decode_enabled and not rows_on,
+                decode_token_threshold=1 if rows_on else None,
                 ctx_bucket=ctx_bucket,
                 device=device,
                 compiled_graph_input=True,
             )
-            # Plain single-token target decode graph (spec off) -> decode variant.
+            # When spec is disabled this first capture is the plain single-token
+            # decode graph, so route it through the decode compile variant (the
+            # per-phase optlevel override). This site never captures the
+            # jump-forward graph. So no JF guard is needed here. When spec is
+            # enabled it is the draft-length target graph and must use the shared
+            # capture backend. The plain decode graph is captured separately below.
             if self.lora_enabled:
                 kwargs["adapter_ids"] = (
                     torch.arange(
-                        kwargs["input_ids"].shape[0],
-                        dtype=torch.int64,
-                        device=self.device,
+                        kwargs["input_ids"].shape[0], dtype=torch.int64, device=self.device
                     )
                     % 2
                 )
             try:
-                with self._plain_decode_capture() as plain_decode_capture:
-                    _ = plain_decode_capture(**kwargs)
+                if not spec_decode_enabled or rows_on:
+                    with self._plain_decode_capture() as plain_decode_capture:
+                        _ = plain_decode_capture(**kwargs)
+                else:
+                    # TODO(compiler-args): this is the spec-verify (draft-length
+                    # target) graph. To tune its arguments, wrap this call with
+                    # scoped_compiler_args(self.resolve_graph_compiler_args(
+                    # "spec_verify")) and add a branch in the model
+                    # compiler_args_for.
+                    _ = self.capture_backend_model(**kwargs)
             except CaptureComplete:
                 logger.debug(
-                    "Graph capture for target model decode completed: batch size=%s",
+                    "Graph capture for decode completed: batch size=%s", batch_size
+                )
+
+        if spec_decode_enabled:
+            if not rows_on:
+                # === Target model decode WITHOUT spec decode ===
+                # (When rows_on=True, the first block above already captured the plain
+                # no_spec decode graph unless VLLM_NEURON_DSPARK_ROWS_SKIP_NO_SPEC=1.)
+                logger.debug(
+                    "Target model decode graph capture WITH spec decode completed: batch size=%s",
                     batch_size,
                 )
-            logger.debug(
-                "Target model decode graph capture WITHOUT spec decode completed: batch size=%s",
-                batch_size,
-            )
+                kwargs = self._build_decode_synthetic_inputs(
+                    batch_size,
+                    context_len,
+                    spec_decode_enabled=False,
+                    decode_token_threshold=1,
+                    ctx_bucket=ctx_bucket,
+                    device=device,
+                    compiled_graph_input=True,
+                )
+                # Plain single-token target decode graph (spec off) -> decode variant.
+                if self.lora_enabled:
+                    kwargs["adapter_ids"] = (
+                        torch.arange(
+                            kwargs["input_ids"].shape[0],
+                            dtype=torch.int64,
+                            device=self.device,
+                        )
+                        % 2
+                    )
+                try:
+                    with self._plain_decode_capture() as plain_decode_capture:
+                        _ = plain_decode_capture(**kwargs)
+                except CaptureComplete:
+                    logger.debug(
+                        "Graph capture for target model decode completed: batch size=%s",
+                        batch_size,
+                    )
+                logger.debug(
+                    "Target model decode graph capture WITHOUT spec decode completed: batch size=%s",
+                    batch_size,
+                )
 
             # === Draft model decode graph capture ===
             logger.info(
@@ -7656,63 +7687,20 @@ class NeuronModelRunner(
         )
         # VLLM_NEURON_DSPARK_ROWS: the verify graphs are the row graphs (warmed below), not bucket x (K + 1) rows.
         rows_on = spec_decode_enabled and bool(self._rows_graphs_cfg())
-        kwargs = self._build_decode_synthetic_inputs(
-            batch_size,
-            context_len,
-            spec_decode_enabled=spec_decode_enabled and not rows_on,
-            # a row-budget server has no bucket x (K + 1) graph: this first call is the plain decode graph
-            decode_token_threshold=1 if rows_on else None,
-            ctx_bucket=ctx_bucket,
-            compiled_graph_input=True,
-        )
-        if self._tensor_replacer is not None:
-            set_active_context(
-                self._tensor_replacer.warmup_context(
-                    kwargs["input_ids"].shape[0], self.device
-                )
+        skip_no_spec = rows_on and self._rows_skip_no_spec_for(batch_size)
+        if skip_no_spec:
+            logger.info(
+                "Skipping plain no_spec decode warmup for batch_size=%d "
+                "(VLLM_NEURON_DSPARK_ROWS_SKIP_NO_SPEC=1; 0-draft decode reuses verify row graphs).",
+                batch_size,
             )
-        # This site builds a single-token graph when spec is off. It never
-        # builds the jump-forward graph. The JF NEFF has a separate warmup block
-        # below that always uses self.model. So no JF guard is needed here. This
-        # matches the execute-time route (max_query_len == 1). With spec on this
-        # is the draft-length graph, so use the shared self.model.
-        if self.lora_enabled:
-            kwargs["adapter_ids"] = (
-                torch.arange(
-                    kwargs["input_ids"].shape[0], dtype=torch.int64, device=self.device
-                )
-                % 2
-            )
-        if not spec_decode_enabled or rows_on:
-            with self._plain_decode_forward() as plain_decode_forward:
-                model_output = plain_decode_forward(**kwargs)
         else:
-            # TODO(compiler-args): this is the spec-verify (draft-length target)
-            # graph. To tune its arguments, wrap this call with
-            # scoped_compiler_args(self.resolve_graph_compiler_args(
-            # "spec_verify")) and add a branch in the model compiler_args_for.
-            model_output = self.model(**kwargs)
-        if self.use_async_scheduling:
-            self._materialize_warmup_output(model_output)
-        if self._tensor_replacer is not None:
-            set_active_context(None)
-        logger.debug(
-            "Target model decode warmup completed: %d tokens",
-            kwargs["input_ids"].shape[0],
-        )
-
-        if spec_decode_enabled:
-            # === Target model decode warmup WITHOUT spec decode ===
-            # When spec decode is enabled, also compile the non-spec path.
-            # This NEFF is used when:
-            # 1. Propose is skipped near max_model_len (max_position > limit)
-            # 2. DI (disaggregated inference): prefill aux_hidden_states aren't
-            #    transferred to decode, so the first decode re-runs without spec.
             kwargs = self._build_decode_synthetic_inputs(
                 batch_size,
                 context_len,
-                spec_decode_enabled=False,
-                decode_token_threshold=1,
+                spec_decode_enabled=spec_decode_enabled and not rows_on,
+                # a row-budget server has no bucket x (K + 1) graph: this first call is the plain decode graph
+                decode_token_threshold=1 if rows_on else None,
                 ctx_bucket=ctx_bucket,
                 compiled_graph_input=True,
             )
@@ -7722,26 +7710,80 @@ class NeuronModelRunner(
                         kwargs["input_ids"].shape[0], self.device
                     )
                 )
-            # Plain single-token target decode graph (spec off) -> decode variant.
+            # This site builds a single-token graph when spec is off. It never
+            # builds the jump-forward graph. The JF NEFF has a separate warmup block
+            # below that always uses self.model. So no JF guard is needed here. This
+            # matches the execute-time route (max_query_len == 1). With spec on this
+            # is the draft-length graph, so use the shared self.model.
             if self.lora_enabled:
                 kwargs["adapter_ids"] = (
                     torch.arange(
-                        kwargs["input_ids"].shape[0],
-                        dtype=torch.int64,
-                        device=self.device,
+                        kwargs["input_ids"].shape[0], dtype=torch.int64, device=self.device
                     )
                     % 2
                 )
-            with self._plain_decode_forward() as plain_decode_forward:
-                model_output = plain_decode_forward(**kwargs)
+            if not spec_decode_enabled or rows_on:
+                with self._plain_decode_forward() as plain_decode_forward:
+                    model_output = plain_decode_forward(**kwargs)
+            else:
+                # TODO(compiler-args): this is the spec-verify (draft-length target)
+                # graph. To tune its arguments, wrap this call with
+                # scoped_compiler_args(self.resolve_graph_compiler_args(
+                # "spec_verify")) and add a branch in the model compiler_args_for.
+                model_output = self.model(**kwargs)
             if self.use_async_scheduling:
                 self._materialize_warmup_output(model_output)
             if self._tensor_replacer is not None:
                 set_active_context(None)
             logger.debug(
-                "Target model decode warmup WITHOUT spec decode completed: %d tokens",
+                "Target model decode warmup completed: %d tokens",
                 kwargs["input_ids"].shape[0],
             )
+
+        if spec_decode_enabled:
+            if not rows_on:
+                # === Target model decode warmup WITHOUT spec decode ===
+                # When spec decode is enabled, also compile the non-spec path.
+                # This NEFF is used when:
+                # 1. Propose is skipped near max_model_len (max_position > limit)
+                # 2. DI (disaggregated inference): prefill aux_hidden_states aren't
+                #    transferred to decode, so the first decode re-runs without spec.
+                # (When rows_on=True, the first block above already warmed the plain
+                # no_spec decode graph unless VLLM_NEURON_DSPARK_ROWS_SKIP_NO_SPEC=1.)
+                kwargs = self._build_decode_synthetic_inputs(
+                    batch_size,
+                    context_len,
+                    spec_decode_enabled=False,
+                    decode_token_threshold=1,
+                    ctx_bucket=ctx_bucket,
+                    compiled_graph_input=True,
+                )
+                if self._tensor_replacer is not None:
+                    set_active_context(
+                        self._tensor_replacer.warmup_context(
+                            kwargs["input_ids"].shape[0], self.device
+                        )
+                    )
+                # Plain single-token target decode graph (spec off) -> decode variant.
+                if self.lora_enabled:
+                    kwargs["adapter_ids"] = (
+                        torch.arange(
+                            kwargs["input_ids"].shape[0],
+                            dtype=torch.int64,
+                            device=self.device,
+                        )
+                        % 2
+                    )
+                with self._plain_decode_forward() as plain_decode_forward:
+                    model_output = plain_decode_forward(**kwargs)
+                if self.use_async_scheduling:
+                    self._materialize_warmup_output(model_output)
+                if self._tensor_replacer is not None:
+                    set_active_context(None)
+                logger.debug(
+                    "Target model decode warmup WITHOUT spec decode completed: %d tokens",
+                    kwargs["input_ids"].shape[0],
+                )
 
             # === Draft model warmup ===
             logger.info(

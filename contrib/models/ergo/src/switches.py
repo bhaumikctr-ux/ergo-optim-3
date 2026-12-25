@@ -174,6 +174,9 @@ SWITCHES: dict[str, Switch] = {
     _P + "CP_SEG_MAX": _graph("0", "1024", "vllm_neuron/functional/attention/attention_segmented_cte.py"),
     _P + "DSPARK_STACK": _graph("0", "1", "vllm_neuron/utils/dspark_stack.py"),
     _P + "DSPARK_K_TABLE": _graph("unset", "default", "vllm_neuron/envs.py"),
+    _P + "DSPARK_WINDOW": _graph("unset", "4096", "vllm_neuron/envs.py"),
+    _P + "DSPARK_RING_KERNEL": _graph("0", "1", "vllm_neuron/envs.py"),
+    _P + "DSPARK_GROUP_RING": _graph("0", "1", "vllm_neuron/envs.py"),
     _P + "DSPARK_RING_LNC2": _graph("0", "1", "vllm_neuron/functional/attention/ring_attention.py"),
     _P + "DSPARK_RING_EXTRA_SLOTS": _graph("0", "8", "vllm_neuron/envs.py"),
     _P + "DSPARK_RING_PREFIX_CACHE": Switch(
@@ -185,6 +188,7 @@ SWITCHES: dict[str, Switch] = {
         evidence="Host CPU RAM snapshot pool size for warm DSpark ring restore; no device graph change.",
     ),
     _P + "DSPARK_ROWS_SHARE_PAD": _graph("0", "1", "vllm_neuron/vllm/spec_decode/dspark_rows.py"),
+    _P + "DSPARK_ROWS_SKIP_NO_SPEC": _graph("0", "1", "vllm_neuron/envs.py"),
     _P + "DSPARK_CONFIDENCE_ADAPTIVE": _graph("0", "1", "vllm_neuron/model/qwen3/dspark_model.py"),
     _P + "DSPARK_CONF_MIN_PROB": Switch(
         "0.15", "host", SETTINGS, read_in="vllm_neuron/vllm/spec_decode/dspark_rows.py",

@@ -62,16 +62,36 @@ class DSparkRowsRunnerMixin:
     def _rows_k(self) -> int:
         return self.speculative_config.num_speculative_tokens
 
+    def _rows_skip_no_spec_for(self, batch_size: int) -> bool:
+        """Whether plain 0-draft decode for ``batch_size`` reuses a verify row graph instead of a no-spec NEFF.
+
+        Active only when ``VLLM_NEURON_DSPARK_ROWS_SKIP_NO_SPEC=1`` and ``batch_size`` has at least one
+        warmed verify row graph (plain-only buckets with ``batch_size >= max(rows)`` always keep their
+        no-spec NEFF).
+        """
+        return (
+            bool(envs.VLLM_NEURON_DSPARK_ROWS_SKIP_NO_SPEC)
+            and bool(self._rows_graphs_cfg())
+            and not self._rows_plain_only(batch_size)
+            and bool(self._rows_graphs_for_bucket(batch_size))
+        )
+
     def _rows_plan_step(
         self,
         actual_num_tokens: np.ndarray,
         padded_num_reqs: int,
         has_spec_tokens: bool,
         padded_or_packed: bool,
+        *,
+        is_decode: bool = False,
     ) -> dspark_rows.RowLayout | None:
         """The row layout of this step, or None when it is not a verify step of the row graphs.
 
         ``actual_num_tokens`` holds the tokens each request is scheduled (its last token plus its drafts).
+        When ``VLLM_NEURON_DSPARK_ROWS_SKIP_NO_SPEC=1`` and the step is a pure 0-draft decode step
+        (``not has_spec_tokens``, ``is_decode``, ``max(actual_num_tokens) <= 1``) for a bucket with
+        warmed verify row graphs, routes the step onto the smallest warmed row graph with zero drafts
+        per request so no separate ``no_spec`` NEFF needs to be compiled or loaded.
 
         Raises:
             RuntimeError: The step needs more rows than the largest listed graph. The scheduler plans the drafts of
@@ -79,9 +99,21 @@ class DSparkRowsRunnerMixin:
         """
         self._rows_step = None
         graphs = self._rows_graphs_cfg()
-        if not graphs or not has_spec_tokens or padded_or_packed:
+        if not graphs or padded_or_packed:
             return None
-        drafts = np.maximum(np.asarray(actual_num_tokens, dtype=np.int64) - 1, 0)
+        actual_arr = np.asarray(actual_num_tokens, dtype=np.int64)
+        if actual_arr.size == 0:
+            return None
+        if not has_spec_tokens:
+            if not (
+                is_decode
+                and int(actual_arr.max()) <= 1
+                and self._rows_skip_no_spec_for(padded_num_reqs)
+            ):
+                return None
+            # Restrict selection to graphs actually warmed for this bucket.
+            graphs = tuple(self._rows_graphs_for_bucket(padded_num_reqs))
+        drafts = np.maximum(actual_arr - 1, 0)
         if int(drafts.max()) > self._rows_k():
             return None
         share_pad = dspark_rows.is_share_pad_enabled()
