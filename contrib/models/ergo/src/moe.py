@@ -784,6 +784,10 @@ class ErgoMoE(nn.Module):
         ):
             from .kernels.moe_cte_fp8_opt import ergo_moe_cte_fp8_opt_kernel
 
+            # For T <= 512 (mean 16 tokens/expert at E=256, top_k=8), omit the B=512
+            # loop (_body_512) to avoid ~96 static DMA descriptors x 63 MoE layers in
+            # the sub-chunk prefill NEFF while preserving exact numerical output.
+            max_block_tiles = 2 if x.shape[0] <= 512 else 4
             out = wrap_nki(ergo_moe_cte_fp8_opt_kernel)[2](
                 hidden_states=x,
                 comb=comb.contiguous(),
@@ -794,6 +798,7 @@ class ErgoMoE(nn.Module):
                 expert_norm=self.expert_norm,
                 eps=self.eps,
                 dge=tkg_dge_mode(),
+                max_block_tiles=max_block_tiles,
             )
             out = out[0] if isinstance(out, (tuple, list)) else out
             return out.float()

@@ -750,6 +750,17 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3):
                 "several requests' priors in one chunk only through the flat prefill path"
             )
         warn_block_verify_with_flat()
+        if prefill_global_flat() and config.max_position_embeddings >= 262144:
+            logger.warning(
+                "[ergo] VLLM_NEURON_ERGO_PREFILL_GLOBAL_FLAT=1 with max_position_embeddings=%d "
+                "statically unrolls nkilib attention_cte across all %d global layers "
+                "(4 heads x 8 sections x S/128 Q-groups), which can inflate prefill NEFF "
+                "DMA-ring HBM spill to ~1.5 GB at T=2048. For multi-bucket decode on 24 GiB/core "
+                "HBM, prefer VLLM_NEURON_ERGO_PREFILL_GLOBAL_FLAT=0 with "
+                "VLLM_NEURON_ERGO_PREFILL_QKV_PE_TRANSPOSE=1 and VLLM_NEURON_CP_SEG_MAX=1024.",
+                config.max_position_embeddings,
+                sum(1 for t in config.layer_types if t != "sliding_attention"),
+            )
         if os.environ.get("VLLM_NEURON_ERGO_NUM_LAYERS", "").strip():
             logger.warning(
                 "[ergo] VLLM_NEURON_ERGO_NUM_LAYERS is set: building only the first %d decoder "
