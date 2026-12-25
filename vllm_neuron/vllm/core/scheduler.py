@@ -3492,6 +3492,54 @@ class NeuronScheduler(Scheduler):
                 return req
         return so_waiters[0] if so_waiters else None
 
+    @classmethod
+    def _connector_meta_has_work(cls, meta: object) -> bool:
+        """Return whether a KV connector metadata payload carries active transfer work.
+
+        An empty ``OffloadingConnectorMetadata`` (``load_jobs={}``, ``store_jobs={}``,
+        ``jobs_to_flush=[]``) carries no work and must not mask a zero-token livelock.
+        Unknown metadata types with none of the standard transfer attributes are treated
+        conservatively as having work so legitimate async pulls are never dropped.
+        """
+        if meta is None:
+            return False
+        children = getattr(meta, "connectors", None)
+        if isinstance(children, dict):
+            return any(cls._connector_meta_has_work(c) for c in children.values())
+        if isinstance(children, (list, tuple)):
+            return any(cls._connector_meta_has_work(c) for c in children)
+        found_known_field = False
+        for attr in (
+            "load_jobs",
+            "store_jobs",
+            "jobs_to_flush",
+            "reqs_to_load",
+            "reqs_to_store",
+            "reqs_to_recv",
+            "reqs_to_save",
+            "reqs_to_send",
+        ):
+            if hasattr(meta, attr):
+                found_known_field = True
+                if getattr(meta, attr):
+                    return True
+        if found_known_field:
+            return False
+        return True
+
+    @classmethod
+    def _scheduler_output_has_kv_work(cls, scheduler_output: "SchedulerOutput") -> bool:
+        """Return whether a zero-token ``SchedulerOutput`` performed real connector/lifecycle work."""
+        if (
+            getattr(scheduler_output, "finished_req_ids", None)
+            or getattr(scheduler_output, "free_encoder_mm_hashes", None)
+            or getattr(scheduler_output, "scheduled_encoder_inputs", None)
+        ):
+            return True
+        return cls._connector_meta_has_work(
+            getattr(scheduler_output, "kv_connector_metadata", None)
+        )
+
     def _admissible_deferred_waiters(
         self, deferred_passthrough: list[Request]
     ) -> list[Request]:
@@ -4135,6 +4183,7 @@ class NeuronScheduler(Scheduler):
         chunk_cap = self._interleave_prefill_chunk_cap(
             prefill_only_step, running_holdback
         )
+        kv_holding_before = len(self.kv_holding_waiting)
         try:
             with self._prefill_chunk_budget(prefill_only_step, chunk_cap=chunk_cap):
                 scheduler_output = self._call_base_schedule(throttle_prefills)
@@ -4147,6 +4196,108 @@ class NeuronScheduler(Scheduler):
         if self._rows_cut:
             self._restore_unscheduled_drafts(scheduler_output)
         self._note_prefill_refusal(running_holdback, scheduler_output)
+
+        # Livelock guard (deferred KV-fetch + running_holdback):
+        # When a prefill-only step hid running decodes and the base scheduler
+        # returned 0 tokens with no KV allocation failure, no admitted request,
+        # and no newly queued KV transfer work:
+        # 1) If cap_deferred_admission lowered max_num_active_reqs to <= len(kv_holding_waiting),
+        #    retry once with max_num_active_reqs widened by len(kv_holding_waiting) while
+        #    keeping max_num_running_reqs capped to max_prefills_per_batch so a completed
+        #    KV-fetch waiter can be promoted into running.
+        # 2) If the prefill step STILL schedules 0 tokens, immediately fall back to
+        #    scheduling the held-back decodes in this step so an unschedulable deferred
+        #    waiter can never starve running decodes in an infinite empty-step loop.
+        def _is_stalled_empty_prefill() -> bool:
+            return (
+                prefill_only_step
+                and scheduler_output.total_num_scheduled_tokens == 0
+                and self._failed_kv_allocation is None
+                and not self.running
+                and len(self.kv_holding_waiting) <= kv_holding_before
+                and not self._scheduler_output_has_kv_work(scheduler_output)
+            )
+
+        if (
+            _is_stalled_empty_prefill()
+            and cap_deferred_admission
+            and max_num_running_reqs_override is not None
+            and max_num_running_reqs_override > 0
+            and len(self.kv_holding_waiting) > 0
+        ):
+            max_active_room = max(
+                0,
+                original_max_num_active_reqs
+                - len(running_holdback)
+                - (aside is not None),
+            )
+            widened_active = min(
+                max_active_room,
+                max_num_running_reqs_override + len(self.kv_holding_waiting),
+            )
+            prev_active = min(
+                original_max_num_active_reqs, max_num_running_reqs_override
+            )
+            if widened_active > prev_active:
+                self.max_num_running_reqs = max_num_running_reqs_override
+                self.max_num_active_reqs = widened_active
+                self._failed_kv_allocation = None
+                self._pack_cut_stride = (
+                    self._dcp_stride if self._pack > 1 and prefill_only_step else 0
+                )
+                hidden_from_pass = self._hide_from_pass() if self._pass_only else None
+                try:
+                    with self._prefill_chunk_budget(
+                        prefill_only_step, chunk_cap=chunk_cap
+                    ):
+                        scheduler_output = self._call_base_schedule(throttle_prefills)
+                finally:
+                    if hidden_from_pass is not None:
+                        self._restore_after_pass(hidden_from_pass)
+                    self._pack_cut_stride = 0
+                    self.max_num_running_reqs = original_max_num_running_reqs
+                    self.max_num_active_reqs = original_max_num_active_reqs
+                self._note_prefill_refusal(running_holdback, scheduler_output)
+
+        if running_holdback and _is_stalled_empty_prefill():
+            decode_fallback = [
+                req for req in running_holdback if not self._is_prefill_request(req)
+            ]
+            if decode_fallback:
+                now = self._clock()
+                last_log = getattr(self, "_empty_prefill_fallback_logged_at", None)
+                if last_log is None or now - last_log >= 60.0:
+                    self._empty_prefill_fallback_logged_at = now
+                    logger.warning(
+                        "Prefill step scheduled 0 tokens with no KV allocation failure "
+                        "(waiting=%d, kv_holding_waiting=%d, deferred=%d, "
+                        "finished_recving_kv=%d); falling back to %d held-back decode(s) "
+                        "to prevent livelock.",
+                        len(self.waiting),
+                        len(self.kv_holding_waiting),
+                        len(self.deferred_waiting),
+                        len(self.finished_recving_kv_req_ids),
+                        len(decode_fallback),
+                    )
+                running_holdback = [
+                    req for req in running_holdback if self._is_prefill_request(req)
+                ]
+                self.running = decode_fallback
+                prefill_only_step = False
+                self.max_num_running_reqs = len(self.running)
+                self.max_num_active_reqs = min(
+                    original_max_num_active_reqs, len(self.running)
+                )
+                if self._rows_graphs:
+                    self._share_verify_rows()
+                try:
+                    scheduler_output = self._call_base_schedule(throttle_prefills)
+                finally:
+                    self.max_num_running_reqs = original_max_num_running_reqs
+                    self.max_num_active_reqs = original_max_num_active_reqs
+                if self._rows_cut:
+                    self._restore_unscheduled_drafts(scheduler_output)
+
         self._log_split_pool_free()
         self._record_resumed_prefill_ends(scheduler_output)
 
