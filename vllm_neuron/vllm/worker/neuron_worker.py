@@ -1620,22 +1620,57 @@ class NeuronWorker(WorkerBase):
         )
         return available
 
+    @staticmethod
+    def _tensor_storage_key(tensor) -> tuple:
+        """Return a deduplication key for a model parameter or buffer.
+
+        Uses ``(data_ptr, nbytes)`` when a live host/device address is available
+        so both direct ``nn.Parameter`` aliases (e.g. DSpark ``alias_target_head``)
+        and same-storage wrappers are counted once while disjoint slices of a
+        larger storage remain distinct. Falls back to ``untyped_storage()`` and
+        finally ``id(tensor)`` for meta, unmaterialized, or mock tensors where
+        ``data_ptr() == 0`` or unsupported.
+        """
+        nbytes = int(getattr(tensor, "nbytes", 0))
+        try:
+            ptr = int(tensor.data_ptr())
+            if ptr != 0:
+                return ("ptr", ptr, nbytes)
+        except Exception:
+            pass
+        try:
+            storage = tensor.untyped_storage()
+            sptr = int(storage.data_ptr())
+            snbytes = int(storage.nbytes())
+            if sptr != 0:
+                return ("storage", sptr, snbytes)
+        except Exception:
+            pass
+        return ("id", id(tensor))
+
     def _get_byte_used_from_model(self) -> int:
         """
         Use the model params and buffers to calculate the size of tensors
-        allocated on device.
+        allocated on device, deduplicating shared parameter/buffer storages
+        (such as DSpark's aliased ``embed_tokens`` and ``lm_head``).
         """
-        bytes_used_params = sum(p.nbytes for p in self.model_runner.model.parameters())
-        bytes_used_buffers = sum(b.nbytes for b in self.model_runner.model.buffers())
-        # Add spec decode model weights.
+        seen: set[tuple] = set()
+        total_bytes = 0
+        modules = [self.model_runner.model]
         if self.model_runner.drafter is not None:
-            bytes_used_params += sum(
-                p.nbytes for p in self.model_runner.drafter.model.parameters()
-            )
-            bytes_used_buffers += sum(
-                b.nbytes for b in self.model_runner.drafter.model.buffers()
-            )
-        return bytes_used_params + bytes_used_buffers
+            modules.append(self.model_runner.drafter.model)
+        for module in modules:
+            for tensor in module.parameters():
+                key = self._tensor_storage_key(tensor)
+                if key not in seen:
+                    seen.add(key)
+                    total_bytes += tensor.nbytes
+            for tensor in module.buffers():
+                key = self._tensor_storage_key(tensor)
+                if key not in seen:
+                    seen.add(key)
+                    total_bytes += tensor.nbytes
+        return total_bytes
 
     def _get_encoder_cache_bytes(self) -> int:
         """Return the HBM bytes of the on-device encoder cache, or 0.
