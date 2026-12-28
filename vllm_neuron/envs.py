@@ -59,7 +59,10 @@ if TYPE_CHECKING:
     VLLM_NEURON_INTERLEAVE_ITL_GUARD_OSL: Optional[str] = None
     VLLM_NEURON_INTERLEAVE_MAX_DECODE_STEPS: Optional[str] = None
     VLLM_NEURON_INTERLEAVE_SUBCHUNK_TOKENS: Optional[str] = None
+    VLLM_NEURON_INTERLEAVE_SUBCHUNK_GUARD: Optional[str] = None
     VLLM_NEURON_INTERLEAVE_MIN_DECODE_CONCURRENCY: Optional[str] = None
+    VLLM_NEURON_WAITING_FIT_FIRST: Optional[str] = None
+    VLLM_NEURON_PRIORITIZE_COMPLETED_KV_HOLDING: Optional[str] = None
     # Path of a key=value file the scheduler re-reads for the scheduler
     # options above while the server runs (benchmark sweeps). See NeuronScheduler.
     VLLM_NEURON_SCHEDULER_CONTROL_FILE: Optional[str] = None
@@ -586,8 +589,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_NEURON_INTERLEAVE_SUBCHUNK_TOKENS": lambda: os.getenv(
         "VLLM_NEURON_INTERLEAVE_SUBCHUNK_TOKENS"
     ),
+    "VLLM_NEURON_INTERLEAVE_SUBCHUNK_GUARD": lambda: os.getenv(
+        "VLLM_NEURON_INTERLEAVE_SUBCHUNK_GUARD"
+    ),
     "VLLM_NEURON_INTERLEAVE_MIN_DECODE_CONCURRENCY": lambda: os.getenv(
         "VLLM_NEURON_INTERLEAVE_MIN_DECODE_CONCURRENCY"
+    ),
+    # Free-pool fit tier inside waiting_order=hit_first (default off).
+    "VLLM_NEURON_WAITING_FIT_FIRST": lambda: os.getenv(
+        "VLLM_NEURON_WAITING_FIT_FIRST"
+    ),
+    # Prioritize completed kv_holding_waiting waiters ahead of unschedulable waiting/loading heads (default off).
+    "VLLM_NEURON_PRIORITIZE_COMPLETED_KV_HOLDING": lambda: os.getenv(
+        "VLLM_NEURON_PRIORITIZE_COMPLETED_KV_HOLDING"
     ),
     "VLLM_NEURON_SCHEDULER_CONTROL_FILE": lambda: os.getenv(
         "VLLM_NEURON_SCHEDULER_CONTROL_FILE"
