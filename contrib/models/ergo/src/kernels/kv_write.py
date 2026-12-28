@@ -28,16 +28,8 @@ from nki.isa.constants import oob_mode
 P = 128
 
 
-@nki.jit(mode="trace")
-def kv_write_packed_k_kernel(K, k_new, slot):
-    """Write the K rows of a decode step into the packed pool ``K`` in place.
-
-    Args:
-        K: the pool as it is bound, ``[pages, block / 2, D, 2]`` or ``[pages, 1, block / 2, D, 2]`` (one KV head), FP8 or
-            its bytes as uint8. Mutated. Not squeezed by the caller: a view of the input made the compiler copy it.
-        k_new: ``[n, D]`` uint8, the FP8 bytes of the new K rows.
-        slot: ``[n, 1]`` int32, ``page * block + position`` of each row; ``-1`` skips the row.
-    """
+def _kv_write_packed_k_body(K, k_new, slot, lanes):
+    """Shared NKI body for ``kv_write_packed_k_*`` kernels over ``lanes`` (``(0, 1)``, ``(0,)``, or ``(1,)``)."""
     n, D = k_new.shape
     pages, half = K.shape[0], K.shape[-3]
     assert K.shape[-2] == D and K.shape[-1] == 2 and slot.shape == (n, 1), (K.shape, k_new.shape, slot.shape)
@@ -59,7 +51,7 @@ def kv_write_packed_k_kernel(K, k_new, slot):
         nisa.tensor_scalar(dst=row, data=idx, op0=nl.right_shift, operand0=1)
         odd = nl.ndarray((t, 1), dtype=i32, buffer=nl.sbuf)  # slot & 1: the lane
         nisa.tensor_scalar(dst=odd, data=idx, op0=nl.bitwise_and, operand0=1)
-        for lane in range(2):
+        for lane in lanes:
             # the rows of the other parity get -1 (all ones), which no pool row has: the DMA skips them
             skip = nl.ndarray((t, 1), dtype=i32, buffer=nl.sbuf)
             if lane == 0:
@@ -81,3 +73,28 @@ def kv_write_packed_k_kernel(K, k_new, slot):
                 oob_mode=oob_mode.skip,
             )
     return K
+
+
+@nki.jit(mode="trace")
+def kv_write_packed_k_kernel(K, k_new, slot):
+    """Write the K rows of a decode step into the packed pool ``K`` in place.
+
+    Args:
+        K: the pool as it is bound, ``[pages, block / 2, D, 2]`` or ``[pages, 1, block / 2, D, 2]`` (one KV head), FP8 or
+            its bytes as uint8. Mutated. Not squeezed by the caller: a view of the input made the compiler copy it.
+        k_new: ``[n, D]`` uint8, the FP8 bytes of the new K rows.
+        slot: ``[n, 1]`` int32, ``page * block + position`` of each row; ``-1`` skips the row.
+    """
+    return _kv_write_packed_k_body(K, k_new, slot, (0, 1))
+
+
+@nki.jit(mode="trace")
+def kv_write_packed_k_even_kernel(K, k_new, slot):
+    """Single-lane (even positions only, lane 0) in-place packed-FP8 K write for prefill/verify two-pass calls."""
+    return _kv_write_packed_k_body(K, k_new, slot, (0,))
+
+
+@nki.jit(mode="trace")
+def kv_write_packed_k_odd_kernel(K, k_new, slot):
+    """Single-lane (odd positions only, lane 1) in-place packed-FP8 K write for prefill/verify two-pass calls."""
+    return _kv_write_packed_k_body(K, k_new, slot, (1,))

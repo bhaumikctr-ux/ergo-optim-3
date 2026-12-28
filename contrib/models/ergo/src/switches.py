@@ -78,6 +78,7 @@ SWITCHES: dict[str, Switch] = {
     _E + "EMBED_DTYPE": _graph("fp32", "bf16", "config.py"),
     # --- Ergo graph switches, off by default, read as "1" (model.py / attention.py / moe.py) ---
     _E + "FP8_PREFILL_GATHER": _graph("0", "1", "attention.py"),
+    _E + "FP8_PREFILL_KV_WRITE_KERNEL": _graph("0", "1", "attention.py"),
     _E + "PREFILL_SPLIT_REDUCE": _graph("0", "1", "model.py"),
     _E + "FUSED_NORM_GATE": _graph("0", "1", "model.py"),
     _E + "FUSED_POST_FFN": _graph("0", "1", "model.py"),

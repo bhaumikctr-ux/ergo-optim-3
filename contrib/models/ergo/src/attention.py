@@ -94,6 +94,10 @@ _FP8_DECODE_LANE_SCATTER = os.environ.get("VLLM_NEURON_ERGO_FP8_DECODE_LANE_SCAT
 # On a device the decode K write of a packed FP8 global layer is a kernel
 # (kernels/kv_write.py), not torch ops: the torch write made the compiler copy the K pool twice per step. 0 = torch write.
 _KV_WRITE_KERNEL = os.environ.get("VLLM_NEURON_ERGO_KV_WRITE_KERNEL", "1") == "1"
+# Off by default. Use the in-place single-lane NKI packed-FP8 K-write kernels in prefill
+# (even pass then odd pass) instead of two-pass torch ``_write_packed_k``, avoiding
+# pool-sized K layout copies on every prefill chunk. Requires ``_KV_WRITE_KERNEL``.
+_FP8_PREFILL_KV_WRITE_KERNEL = os.environ.get("VLLM_NEURON_ERGO_FP8_PREFILL_KV_WRITE_KERNEL", "0") == "1"
 # Prefill o_proj: the library kernel writes its output as FP32 (its BF16-rounded tile widened in the output DMA) and the
 # FP32 reduce-scatter takes it as it is, which drops the x.float() copy in front of the collective (182 us per layer,
 # compiler estimate). Same values as the BF16 output upcast. Only when the reduce-scatter is FP32; off by default.
@@ -531,7 +535,7 @@ class ErgoAttention(nn.Module):
 
     def _write_kv(
         self, k, v, slot_mapping, block_size: int, prescaled: bool = False, one_row_per_slot: bool = False,
-        write_index=None, verify_rows: bool = False, slot_cache=None,
+        write_index=None, verify_rows: bool = False, slot_cache=None, prefill_rows: bool = False,
     ):
         """Write rows in head-major (head, token) order into the paged cache.
 
@@ -580,9 +584,12 @@ class ErgoAttention(nn.Module):
             # A plain FP8 cache (FP8-only buffer, or VLLM_NEURON_FP8_KV_CARRIER=separate_fp8).
             # The one-pass write only gathers, selects and scatters, so it works on FP8
             # elements as on bytes.
-            if (one_row_per_slot or verify_rows) and self._k_write_by_kernel(k_flat, nkh):
+            use_prefill_kernel = prefill_rows and _FP8_PREFILL_KV_WRITE_KERNEL
+            if (one_row_per_slot or verify_rows or use_prefill_kernel) and self._k_write_by_kernel(k_flat, nkh):
                 self._write_packed_k_kernel(
-                    k_flat, slot_mapping, block_size, per_lane=verify_rows,
+                    k_flat, slot_mapping, block_size,
+                    per_lane=(verify_rows or use_prefill_kernel),
+                    single_lane=use_prefill_kernel,
                     blocks=blocks_1h, pos=pos_1h, slot_i32=k_slot_i32, verify_slots=k_verify_slots,
                 )
             elif one_row_per_slot and _FP8_DECODE_ONE_PASS and _FP8_DECODE_LANE_SCATTER:
@@ -619,18 +626,23 @@ class ErgoAttention(nn.Module):
 
     def _write_packed_k_kernel(
         self, k_flat, slot_mapping, block_size: int, per_lane: bool = False,
-        blocks=None, pos=None, slot_i32=None, verify_slots=None,
+        blocks=None, pos=None, slot_i32=None, verify_slots=None, single_lane: bool = False,
     ):
         """Write the K rows into their lanes of the packed pool, in place, through the kernel.
 
         One call takes rows of distinct slots: each row gathers its slot, replaces one lane and scatters the slot back, and
         the two cores of a pair share the rows, so two rows of one slot in a call could lose a byte lane. A plain decode
-        step has one row per request. ``per_lane`` is for a verify step, where a request writes positions 2j and 2j + 1
-        together: the even positions go in a first call and the odd ones in a second, which gathers what the first wrote."""
+        step has one row per request. ``per_lane`` is for a verify or prefill step, where a request writes positions 2j
+        and 2j + 1 together: the even positions go in a first call and the odd ones in a second, which gathers what the
+        first wrote. With ``single_lane=True`` (opt-in prefill path), each parity pass runs its single-lane kernel."""
         from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
         from vllm_neuron.utils.hardware_config import get_logical_nc_config
 
-        from .kernels.kv_write import kv_write_packed_k_kernel
+        from .kernels.kv_write import (
+            kv_write_packed_k_even_kernel,
+            kv_write_packed_k_kernel,
+            kv_write_packed_k_odd_kernel,
+        )
 
         pool = self.k_cache
         if per_lane and verify_slots is not None:
@@ -643,8 +655,13 @@ class ErgoAttention(nn.Module):
             slot = torch.where(blocks > 0, blocks.to(torch.int32) * block_size + pos.to(torch.int32), -1)
             calls = [torch.where((pos & 1) == lane, slot, -1) for lane in (0, 1)] if per_lane else [slot]
         rows = k_flat.to(pool.dtype).view(torch.uint8)
-        for part in calls:
-            wrap_nki(kv_write_packed_k_kernel)[get_logical_nc_config()](
+        kernels = (
+            (kv_write_packed_k_even_kernel, kv_write_packed_k_odd_kernel)
+            if (per_lane and single_lane)
+            else (kv_write_packed_k_kernel,) * len(calls)
+        )
+        for kernel_fn, part in zip(kernels, calls):
+            wrap_nki(kernel_fn)[get_logical_nc_config()](
                 K=pool, k_new=rows, slot=part.reshape(-1, 1).to(torch.int32)
             )
 
@@ -725,7 +742,7 @@ class ErgoAttention(nn.Module):
         v = v.view(tokens, self.num_kv_heads_per_rank, self.head_dim).transpose(0, 1)
 
         slot_cache = ErgoAttention._hoisted_slot_index(self, md, md["slot_mapping"], md["block_size"])
-        self._write_kv(k, v, md["slot_mapping"], md["block_size"], slot_cache=slot_cache)
+        self._write_kv(k, v, md["slot_mapping"], md["block_size"], slot_cache=slot_cache, prefill_rows=True)
 
         kv_segment_size = md.get("kv_segment_size")
         if self.dcp_size > 1:

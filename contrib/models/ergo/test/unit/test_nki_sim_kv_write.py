@@ -201,7 +201,8 @@ def test_the_switch_is_in_the_compile_cache_key_only_while_off(monkeypatch):
 
 
 @pytest.mark.parametrize("name", [
-    "VLLM_NEURON_ERGO_FP8_PREFILL_GATHER", "VLLM_NEURON_ERGO_PREFILL_SPLIT_REDUCE", "VLLM_NEURON_ERGO_MOE_COMPACT",
+    "VLLM_NEURON_ERGO_FP8_PREFILL_GATHER", "VLLM_NEURON_ERGO_FP8_PREFILL_KV_WRITE_KERNEL",
+    "VLLM_NEURON_ERGO_PREFILL_SPLIT_REDUCE", "VLLM_NEURON_ERGO_MOE_COMPACT",
     "VLLM_NEURON_ERGO_MOE_ROWS_KERNEL", "VLLM_NEURON_ERGO_FP8_PREFILL_BF16", "VLLM_NEURON_ERGO_FP32_REDUCE",
     "VLLM_NEURON_ERGO_PREFILL_QKV_PE_TRANSPOSE", "VLLM_NEURON_CP_SEG_MAX",
 ])
@@ -255,3 +256,105 @@ def test_a_pool_past_the_slot_limit_keeps_the_torch_write(monkeypatch):
     limit = (1 << 24) // BLOCK
     assert M.ErgoAttention._k_write_by_kernel(layer(limit - 1), None, 1)
     assert not M.ErgoAttention._k_write_by_kernel(layer(limit), None, 1)
+
+
+@pytest.mark.parametrize("start", [0, 5, 31])
+def test_prefill_single_lane_kernels_match_torch_write_and_two_cores(monkeypatch, start):
+    """Two-pass single-lane prefill kernels (even then odd) match two-pass torch ``_write_packed_k``
+    byte-for-byte across multi-tile prefill chunks, DCP -1 non-owned rows, odd start offsets, and LNC=2."""
+    import types
+
+    import ergo_neuron.attention as A
+    import ergo_neuron.kernels.kv_write as KW
+    import libtorch_neuronx_lite.nki.nki_hop as hop
+
+    fp8 = torch.float8_e4m3fn
+    # 512-token chunk across DCP=8: every 256 tokens has 32 live local tokens (one block) + 224 non-owned (block 0)
+    slots = []
+    page = 2
+    pos_cursor = start
+    for i in range(512):
+        if (i // BLOCK) % 8 == 0:
+            slots.append(page * BLOCK + (pos_cursor % BLOCK))
+            pos_cursor += 1
+            if pos_cursor % BLOCK == 0:
+                page += 1
+        else:
+            slots.append(0)
+    # Add a packed second request tail at the end of the chunk
+    for j in range(12):
+        slots[490 + j] = 25 * BLOCK + 11 + j
+
+    g = torch.Generator().manual_seed(100 + start)
+    rows = (torch.randn(len(slots), D, generator=g) * 4).to(fp8)
+    pool = (torch.randn(PAGES, 1, BLOCK // 2, D, 2, generator=g) * 4).to(fp8)
+    want, got = pool.clone(), pool.clone()
+    slot_mapping = torch.tensor(slots)
+    blocks, pos = paged_slot_indices(slot_mapping, BLOCK, PAGES)
+    M._write_packed_k(want, rows, blocks, torch.zeros_like(blocks), pos)
+
+    called_kernels = []
+
+    def _sim_wrap_single(kernel_fn):
+        class _Grid:
+            def __getitem__(self, _lnc):
+                def call(K, k_new, slot):
+                    called_kernels.append(kernel_fn.__name__)
+                    k = K.view(torch.uint8).numpy().copy()
+                    # Exercise both LNC=2 cores in reverse order (1 then 0) to verify zero cross-core race
+                    monkeypatch.setattr(KW.nl, "num_programs", lambda axes=0: 2)
+                    for core in (1, 0):
+                        monkeypatch.setattr(KW.nl, "program_id", lambda axis=0, core=core: core)
+                        nki.simulate(kernel_fn)(K=k, k_new=k_new.numpy(), slot=slot.numpy())
+                    K.view(torch.uint8).copy_(torch.from_numpy(k))
+
+                return call
+
+        return _Grid()
+
+    monkeypatch.setattr(hop, "wrap_nki", _sim_wrap_single)
+    monkeypatch.setattr(A, "_FP8_PREFILL_KV_WRITE_KERNEL", True)
+    monkeypatch.setattr(M.ErgoAttention, "_k_write_by_kernel", lambda self, *a: True)
+
+    layer = M.ErgoAttention.__new__(M.ErgoAttention)
+    torch.nn.Module.__init__(layer)
+    layer.num_kv_heads_per_rank, layer.head_dim, layer.fp8_packed = 1, D, True
+    layer.k_scale = layer.v_scale = 1.0
+    layer._kv_view = None
+    layer.k_cache = got
+    layer.v_cache = torch.zeros(PAGES, 1, BLOCK, D, dtype=fp8)
+    layer.sliding_window = None
+
+    md = {}
+    slot_cache = M.ErgoAttention._hoisted_slot_index(layer, md, slot_mapping, BLOCK)
+    layer._write_kv(rows, rows, slot_mapping, BLOCK, prescaled=True, slot_cache=slot_cache, prefill_rows=True)
+
+    assert called_kernels == ["kv_write_packed_k_even_kernel", "kv_write_packed_k_odd_kernel"]
+    assert torch.equal(got.view(torch.uint8)[1:], want.view(torch.uint8)[1:])
+    assert torch.equal(got.view(torch.uint8)[0], pool.view(torch.uint8)[0])
+
+
+def test_prefill_kv_write_kernel_is_default_off(monkeypatch):
+    """With VLLM_NEURON_ERGO_FP8_PREFILL_KV_WRITE_KERNEL off (default), prefill keeps torch _write_packed_k."""
+    import ergo_neuron.attention as A
+
+    seen = []
+    layer = M.ErgoAttention.__new__(M.ErgoAttention)
+    torch.nn.Module.__init__(layer)
+    layer.num_kv_heads_per_rank, layer.head_dim, layer.fp8_packed = 1, D, True
+    layer.k_scale = layer.v_scale = 1.0
+    layer._kv_view = None
+    layer.k_cache = torch.zeros(PAGES, 1, BLOCK // 2, D, 2, dtype=torch.float8_e4m3fn)
+    layer.v_cache = torch.zeros(PAGES, 1, BLOCK, D, dtype=torch.float8_e4m3fn)
+    layer.sliding_window = None
+
+    monkeypatch.setattr(A, "_FP8_PREFILL_KV_WRITE_KERNEL", False)
+    monkeypatch.setattr(M.ErgoAttention, "_k_write_by_kernel", lambda self, *a: True)
+    monkeypatch.setattr(M.ErgoAttention, "_write_packed_k_kernel", lambda self, *a, **kw: seen.append("kernel"))
+    monkeypatch.setattr(A, "_write_packed_k", lambda *a, **kw: seen.append("torch"))
+
+    slots = torch.tensor([2 * BLOCK + i for i in range(8)])
+    rows = torch.zeros(8, D, dtype=torch.float8_e4m3fn)
+    layer._write_kv(rows, rows, slots, BLOCK, prescaled=True, prefill_rows=True)
+    assert seen == ["torch"]
+

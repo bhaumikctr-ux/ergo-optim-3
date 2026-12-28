@@ -276,6 +276,7 @@ def _model_graph_switches() -> dict[str, str]:
         switches["VLLM_NEURON_ERGO_FP32_COLLECTIVES"] = "1"
     for name in (
         "VLLM_NEURON_ERGO_FP8_PREFILL_GATHER",
+        "VLLM_NEURON_ERGO_FP8_PREFILL_KV_WRITE_KERNEL",
         "VLLM_NEURON_ERGO_PREFILL_SPLIT_REDUCE",
         "VLLM_NEURON_ERGO_FUSED_NORM_GATE",
         "VLLM_NEURON_ERGO_FUSED_POST_FFN",

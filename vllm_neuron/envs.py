@@ -93,6 +93,13 @@ if TYPE_CHECKING:
     # The tensors keep the values and shapes of the old path. Default 0: rebuild each step.
     # See NeuronModelRunner._spec_prep_cache_on.
     VLLM_NEURON_SPEC_PREP_CACHE: bool = False
+    # Coalesce gate-open async offload stores, lower store staging threshold to 2 blocks,
+    # reap in-flight transfers before load gathers, and prioritize flushed/small stores
+    # ahead of background loads. Default 0: stock per-job async offload behavior.
+    VLLM_NEURON_OFFLOAD_STORE_COALESCE: bool = False
+    # Skip MADV_NOHUGEPAGE on host KV offload buffers so Linux THP can back them.
+    # Default 0: stock MADV_NOHUGEPAGE 4 KiB pages.
+    VLLM_NEURON_OFFLOAD_HUGEPAGES: bool = False
     # Sliding-window groups: upload the whole block table only for a step that reads it (a
     # prefill). A decode step uploads its window, and gets a constant in place of the whole
     # table, which no graph reads there unless async speculative decoding corrects positions
@@ -631,6 +638,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "VLLM_NEURON_TAIL_TOKEN_IDS", "0"
     ).strip()
     not in ("0", "false", "False", ""),
+    # Coalesce gate-open async offload stores, lower store staging threshold to 2 blocks,
+    # reap before load gathers, and prioritize flushed/small stores; 0 is stock.
+    "VLLM_NEURON_OFFLOAD_STORE_COALESCE": lambda: os.getenv(
+        "VLLM_NEURON_OFFLOAD_STORE_COALESCE", "0"
+    )
+    .strip()
+    .lower()
+    not in ("0", "false", "no", "off", ""),
+    # Skip MADV_NOHUGEPAGE on host KV offload buffers; 0 is stock.
+    "VLLM_NEURON_OFFLOAD_HUGEPAGES": lambda: os.getenv(
+        "VLLM_NEURON_OFFLOAD_HUGEPAGES", "0"
+    )
+    .strip()
+    .lower()
+    not in ("0", "false", "no", "off", ""),
     # Extra prefill row buckets, comma separated; unset or empty adds none.
     "VLLM_NEURON_PREFILL_TAIL_BUCKETS": lambda: (
         os.getenv("VLLM_NEURON_PREFILL_TAIL_BUCKETS", "").strip() or None
