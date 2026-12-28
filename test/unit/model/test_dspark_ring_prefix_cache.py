@@ -481,3 +481,97 @@ def test_async_drain_fn_invoked_before_eager_ring_ops(monkeypatch):
     prop.note_step_requests(_sched_out(new_reqs=[_new_req("A2", pA + [6] * 64)], num_scheduled={"A2": 576}))
     prop._slot_for("A2")
     assert len(drains) == before + 1
+
+
+def test_group_ring_host_restore_failure_keeps_spmd_free_slots_identical_across_ranks(monkeypatch):
+    """Regression (PR #59): under GROUP_RING=1, restore_slot_from_host() can return False on
+    the 1 owning rank while returning True on the 7 non-owning ranks. _req_ring_start_pos must
+    stay identical across all ranks so release_requests() never diverges _free_slots order."""
+    p_owner = _make_proposer(monkeypatch, max_num_seqs=2, window=512, prefix_cache=1, host_slots=4)
+    p_other = _make_proposer(monkeypatch, max_num_seqs=2, window=512, prefix_cache=1, host_slots=4)
+
+    pA = [17] * 512
+    for prop in (p_owner, p_other):
+        prop.note_step_requests(_sched_out(new_reqs=[_new_req("A", pA)], num_scheduled={"A": 512}))
+        prop._slot_for("A")
+        prop.release_for_step(_sched_out(finished=["A"]))
+        # Evict A to Host RAM with B and C, then free B
+        prop.note_step_requests(
+            _sched_out(
+                new_reqs=[_new_req("B", [22] * 512), _new_req("C", [33] * 512)],
+                num_scheduled={"B": 512, "C": 512},
+            )
+        )
+        prop._slot_for("B")
+        prop._slot_for("C")
+        prop.release_for_step(_sched_out(finished=["B"]))
+
+    # Simulate owning rank refusing in-place restore (calls free_slot + returns False)
+    # while non-owning rank returns True (local is None).
+    orig_free = p_owner.model.model.free_slot
+    monkeypatch.setattr(
+        p_owner.model.model,
+        "restore_slot_from_host",
+        lambda slot, snap, keep_before: (orig_free(slot), False)[1],
+    )
+    monkeypatch.setattr(
+        p_other.model.model,
+        "restore_slot_from_host",
+        lambda slot, snap, keep_before: True,
+    )
+
+    # Full prefix hit (init_comp == len(pA) == 512): previously owning rank set
+    # _req_ring_start_pos = 512 -> usable_hashes = [] -> _free_slots.insert(0, slot),
+    # whereas non-owning ranks kept eff_start = 0 -> _free_slots.append(slot).
+    for prop in (p_owner, p_other):
+        prop.note_step_requests(
+            _sched_out(new_reqs=[_new_req("A2", pA, num_computed=512)], num_scheduled={"A2": 0})
+        )
+        prop._slot_for("A2")
+        prop.release_for_step(_sched_out(finished=["A2"]))
+
+    assert p_owner._free_slots == p_other._free_slots
+    assert p_owner._idle_slot_hashes == p_other._idle_slot_hashes
+    assert p_owner._idle_slot_coverage == p_other._idle_slot_coverage
+    assert p_owner._idle_hash_to_slot == p_other._idle_hash_to_slot
+    assert p_owner.ring_cache_stats["misses"] == 4
+    assert p_other.ring_cache_stats["host_hits"] == 1
+
+
+def test_early_aborted_and_preempted_prefill_requests_do_not_leak_metadata(monkeypatch):
+    """Regression (PR #59): requests admitted in note_step_requests() that finish/abort or
+    are preempted before ever calling _slot_for() must still have their prefix-cache metadata
+    freed in release_for_step()."""
+    prop = _make_proposer(monkeypatch, max_num_seqs=2, window=512, prefix_cache=1)
+    p_abort = [41] * 512
+    p_preempt = [42] * 512
+    p_live = [43] * 512
+
+    prop.note_step_requests(
+        _sched_out(
+            new_reqs=[
+                _new_req("abort_early", p_abort),
+                _new_req("preempt_early", p_preempt),
+                _new_req("live", p_live),
+            ],
+            num_scheduled={"abort_early": 256, "preempt_early": 256, "live": 512},
+        )
+    )
+    # Only "live" reaches propose()/_slot_for(); the other two never enter _slot_of.
+    live_slot = prop._slot_for("live")
+    assert "abort_early" not in prop._slot_of
+    assert "preempt_early" not in prop._slot_of
+    assert "abort_early" in prop._req_prefix_hashes
+    assert "preempt_early" in prop._req_prefix_hashes
+
+    prop.release_for_step(_sched_out(finished=["abort_early"], preempted=["preempt_early"]))
+
+    for leaked_id in ("abort_early", "preempt_early"):
+        assert leaked_id not in prop._req_prefix_hashes
+        assert leaked_id not in prop._req_prompt_len
+        assert leaked_id not in prop._req_num_computed
+        assert leaked_id not in prop._req_initial_computed
+        assert leaked_id not in prop._req_ring_start_pos
+    # Live request and its slot are completely unaffected.
+    assert prop._slot_of == {"live": live_slot}
+    assert "live" in prop._req_prefix_hashes

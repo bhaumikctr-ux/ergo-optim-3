@@ -364,6 +364,19 @@ def _model_graph_switches() -> dict[str, str]:
     return switches
 
 
+def _env_truthy(name: str) -> bool:
+    """Return True for ``1``/``true``/``yes``/``on`` or any nonzero integer."""
+    raw = os.environ.get(name, "").strip().lower()
+    if raw in ("", "0", "false", "no", "off"):
+        return False
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    try:
+        return int(raw) != 0
+    except ValueError:
+        return False
+
+
 def build_fingerprint_inputs(
     vllm_config: "VllmConfig",
     neuron_config: Any,
@@ -411,20 +424,18 @@ def build_fingerprint_inputs(
         # The verify and drafter graphs take the listed row counts (and K as configured): other graphs, listed while on.
         switches["VLLM_NEURON_DSPARK_ROWS"] = os.environ["VLLM_NEURON_DSPARK_ROWS"].replace(" ", "")
         switches["DSPARK_NUM_SPECULATIVE_TOKENS"] = str(spec.num_speculative_tokens)
-    if os.environ.get("VLLM_NEURON_DSPARK_ROWS_SHARE_PAD", "0").strip() == "1" and getattr(spec, "method", None) == "dspark":
-        switches["VLLM_NEURON_DSPARK_ROWS_SHARE_PAD"] = "1"
-    if os.environ.get("VLLM_NEURON_DSPARK_ROWS_SKIP_NO_SPEC", "0").strip() == "1" and getattr(spec, "method", None) == "dspark":
-        switches["VLLM_NEURON_DSPARK_ROWS_SKIP_NO_SPEC"] = "1"
-    if os.environ.get("VLLM_NEURON_DSPARK_CONFIDENCE_ADAPTIVE", "0").strip() == "1" and getattr(spec, "method", None) == "dspark":
-        switches["VLLM_NEURON_DSPARK_CONFIDENCE_ADAPTIVE"] = "1"
-    if os.environ.get("VLLM_NEURON_DSPARK_RING_KERNEL", "0").strip() == "1" and getattr(spec, "method", None) == "dspark":
-        switches["VLLM_NEURON_DSPARK_RING_KERNEL"] = "1"
-    if os.environ.get("VLLM_NEURON_DSPARK_GROUP_RING", "0").strip() == "1" and getattr(spec, "method", None) == "dspark":
-        switches["VLLM_NEURON_DSPARK_GROUP_RING"] = "1"
+    for name in (
+        "VLLM_NEURON_DSPARK_ROWS_SHARE_PAD",
+        "VLLM_NEURON_DSPARK_ROWS_SKIP_NO_SPEC",
+        "VLLM_NEURON_DSPARK_CONFIDENCE_ADAPTIVE",
+        "VLLM_NEURON_DSPARK_RING_KERNEL",
+        "VLLM_NEURON_DSPARK_GROUP_RING",
+        "VLLM_NEURON_DSPARK_RING_LNC2",
+    ):
+        if _env_truthy(name) and getattr(spec, "method", None) == "dspark":
+            switches[name] = "1"
     if os.environ.get("VLLM_NEURON_DSPARK_WINDOW", "").strip() and getattr(spec, "method", None) == "dspark":
         switches["VLLM_NEURON_DSPARK_WINDOW"] = os.environ["VLLM_NEURON_DSPARK_WINDOW"].strip()
-    if os.environ.get("VLLM_NEURON_DSPARK_RING_LNC2", "0").strip() == "1" and getattr(spec, "method", None) == "dspark":
-        switches["VLLM_NEURON_DSPARK_RING_LNC2"] = "1"
     if (
         int(os.environ.get("VLLM_NEURON_DSPARK_RING_EXTRA_SLOTS", "0") or 0) > 0
         and getattr(spec, "method", None) == "dspark"

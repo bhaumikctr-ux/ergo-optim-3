@@ -162,9 +162,21 @@ def test_option_validation_errors():
         sched._set_scheduler_options(_base_options(interleave_itl_guard="maybe"))
     with pytest.raises(ValueError, match="interleave_itl_guard_osl"):
         sched._set_scheduler_options(_base_options(interleave_itl_guard_osl=0))
+    # Default-OFF compatibility: decode_steps_per_prefill > 24 must NOT crash startup
+    # when interleave_itl_guard is disabled (clamped to >= decode_steps_per_prefill).
+    sched._set_scheduler_options(
+        _base_options(decode_steps_per_prefill=32, interleave_itl_guard=False)
+    )
+    assert sched.decode_steps_per_prefill == 32
+    assert sched.interleave_max_decode_steps == 32
+
     with pytest.raises(ValueError, match="interleave_max_decode_steps"):
         sched._set_scheduler_options(
-            _base_options(decode_steps_per_prefill=4, interleave_max_decode_steps=3)
+            _base_options(
+                interleave_itl_guard=True,
+                decode_steps_per_prefill=4,
+                interleave_max_decode_steps=3,
+            )
         )
     with pytest.raises(ValueError, match="interleave_subchunk_tokens"):
         sched._set_scheduler_options(_base_options(interleave_subchunk_tokens=-1))

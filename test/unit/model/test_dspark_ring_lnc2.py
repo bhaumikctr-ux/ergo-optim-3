@@ -100,3 +100,15 @@ def test_ring_lnc2_compile_cache_fingerprint(monkeypatch):
     on = inductor_cache.build_fingerprint_inputs(cfg, nc)
     assert on["model_switches"]["VLLM_NEURON_DSPARK_RING_LNC2"] == "1"
     assert inductor_cache.compute_fingerprint(on) != inductor_cache.compute_fingerprint(base)
+
+    # Truthy variants (true/yes/on/nonzero int) match "1"; falsy variants match unset.
+    for truthy in ("true", "TRUE", "yes", "on", "2"):
+        monkeypatch.setenv("VLLM_NEURON_DSPARK_RING_LNC2", truthy)
+        alt = inductor_cache.build_fingerprint_inputs(cfg, nc)
+        assert alt["model_switches"]["VLLM_NEURON_DSPARK_RING_LNC2"] == "1"
+        assert inductor_cache.compute_fingerprint(alt) == inductor_cache.compute_fingerprint(on)
+    for falsy in ("0", "false", "no", "off", ""):
+        monkeypatch.setenv("VLLM_NEURON_DSPARK_RING_LNC2", falsy)
+        off = inductor_cache.build_fingerprint_inputs(cfg, nc)
+        assert "VLLM_NEURON_DSPARK_RING_LNC2" not in off.get("model_switches", {})
+        assert inductor_cache.compute_fingerprint(off) == inductor_cache.compute_fingerprint(base)

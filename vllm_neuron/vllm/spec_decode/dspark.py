@@ -539,12 +539,15 @@ class DSparkProposer(DFlashProposer):
                     with step_timing.span("ring_clear"):
                         restored = base.model.restore_slot_from_host(chosen, snap, match_pos)
                     self._slot_of[req_id] = chosen
+                    # Keep _req_ring_start_pos identical across all TP ranks regardless of
+                    # restored: under GROUP_RING=1, non-owning ranks return True (local is None)
+                    # while the owning rank may return False (after calling free_slot(chosen)).
+                    # Diverging _req_ring_start_pos would diverge usable_hashes/can_cache in
+                    # release_requests() and desync _free_slots across TP ranks.
+                    self._req_ring_start_pos[req_id] = eff_start
                     if restored is False:
-                        # In-place restore refused; slot was cleanly cleared via free_slot.
-                        self._req_ring_start_pos[req_id] = self._req_initial_computed.get(req_id, 0)
                         self.ring_cache_stats["misses"] += 1
                         return chosen
-                    self._req_ring_start_pos[req_id] = eff_start
                     self.ring_cache_stats["host_hits"] += 1
                     return chosen
 
@@ -620,6 +623,21 @@ class DSparkProposer(DFlashProposer):
         # split ring every rank must hold the same request in the same slot.
         cacheable = finished - preempted
         self.release_requests([r for r in self._slot_of if r in done], cacheable_req_ids=cacheable)
+        # Also evict per-request prefix-cache metadata for requests that finished, aborted,
+        # or were preempted before ever claiming a ring slot in _slot_of.
+        if done and (
+            self._req_prefix_hashes
+            or self._req_prompt_len
+            or self._req_num_computed
+            or self._req_initial_computed
+            or self._req_ring_start_pos
+        ):
+            for req_id in done:
+                self._req_prefix_hashes.pop(req_id, None)
+                self._req_prompt_len.pop(req_id, None)
+                self._req_num_computed.pop(req_id, None)
+                self._req_initial_computed.pop(req_id, None)
+                self._req_ring_start_pos.pop(req_id, None)
 
     def ring_slots(
         self, req_ids: list[str] | None, batch_size: int, device: torch.device

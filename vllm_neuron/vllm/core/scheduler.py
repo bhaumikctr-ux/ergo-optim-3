@@ -796,11 +796,14 @@ class NeuronScheduler(Scheduler):
                 f"interleave_itl_guard_osl must be >= 1, got {itl_guard_osl}"
             )
         itl_max_steps = int(options.get("interleave_max_decode_steps", 24))
-        if itl_max_steps < m:
-            raise ValueError(
-                f"interleave_max_decode_steps ({itl_max_steps}) must be >= "
-                f"decode_steps_per_prefill ({m})"
-            )
+        if itl_guard:
+            if itl_max_steps < m:
+                raise ValueError(
+                    f"interleave_max_decode_steps ({itl_max_steps}) must be >= "
+                    f"decode_steps_per_prefill ({m})"
+                )
+        else:
+            itl_max_steps = max(itl_max_steps, m)
         itl_subchunk = int(options.get("interleave_subchunk_tokens", 0))
         if itl_subchunk < 0:
             raise ValueError(
