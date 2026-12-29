@@ -47,7 +47,11 @@ def _load_fp32_tile(src_hbm, s: int, t: int, h: int):
 
 
 def _rmsnorm_in_sbuf(x_fp32, w_bcast, eps: float):
-    """Compute ``x * rsqrt(mean(x^2, -1) + eps) * w`` completely in FP32 SBUF."""
+    """Compute ``x * rsqrt(mean(x^2, -1) + eps) * w`` completely in FP32 SBUF.
+
+    Reuses the scratch ``sq`` buffer across the normalize and weight-scale steps so
+    peak live SBUF stays at 3 ``(t, H)`` FP32 tiles (96 KiB/partition at H=8192).
+    """
     t, h = x_fp32.shape
     sq = nl.ndarray((t, h), dtype=nl.float32, buffer=nl.sbuf)
     nisa.tensor_tensor(dst=sq, data1=x_fp32, data2=x_fp32, op=nl.multiply)
@@ -64,10 +68,9 @@ def _rmsnorm_in_sbuf(x_fp32, w_bcast, eps: float):
     )
     inv_rms = nl.ndarray((t, 1), dtype=nl.float32, buffer=nl.sbuf)
     nisa.activation(dst=inv_rms, op=nl.rsqrt, data=mean_eps)
-    normed = nl.ndarray((t, h), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.tensor_scalar(dst=normed, data=x_fp32, op0=nl.multiply, operand0=inv_rms)
+    nisa.tensor_scalar(dst=sq, data=x_fp32, op0=nl.multiply, operand0=inv_rms)
     out = nl.ndarray((t, h), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.tensor_tensor(dst=out, data1=normed, data2=w_bcast, op=nl.multiply)
+    nisa.tensor_tensor(dst=out, data1=sq, data2=w_bcast, op=nl.multiply)
     return out
 
 
@@ -115,23 +118,26 @@ def ergo_post_norm_gate_kernel(branch, residual, post_w, gate_a, gate_b, eps: fl
     lo, hi = _shard_rows(T)
     if lo == hi:
         return out
-    pw_row = nl.ndarray((1, H), dtype=nl.float32, buffer=nl.sbuf)
-    ga_row = nl.ndarray((1, H), dtype=nl.float32, buffer=nl.sbuf)
-    gb_row = nl.ndarray((1, H), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.dma_copy(dst=pw_row, src=post_w[0:1, 0:H])
-    nisa.dma_copy(dst=ga_row, src=gate_a[0:1, 0:H])
-    nisa.dma_copy(dst=gb_row, src=gate_b[0:1, 0:H])
-    eff_w_row = nl.ndarray((1, H), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.tensor_tensor(dst=eff_w_row, data1=pw_row, data2=ga_row, op=nl.multiply)
     for s in range(lo, hi, P_TILE):
         t = min(P_TILE, hi - s)
+        # Stage 1: post-norm on branch (load residual & gate_b AFTER so live tiles stay <= 4 x 32 KiB).
+        pw_row = nl.ndarray((1, H), dtype=nl.float32, buffer=nl.sbuf)
+        ga_row = nl.ndarray((1, H), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.dma_copy(dst=pw_row, src=post_w[0:1, 0:H])
+        nisa.dma_copy(dst=ga_row, src=gate_a[0:1, 0:H])
+        eff_w_row = nl.ndarray((1, H), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_tensor(dst=eff_w_row, data1=pw_row, data2=ga_row, op=nl.multiply)
         b_sb = _load_fp32_tile(branch, s, t, H)
-        r_sb = _load_fp32_tile(residual, s, t, H)
         ew_bcast = nl.ndarray((t, H), dtype=nl.float32, buffer=nl.sbuf)
-        gb_bcast = nl.ndarray((t, H), dtype=nl.float32, buffer=nl.sbuf)
         _broadcast_row(eff_w_row, ew_bcast)
-        _broadcast_row(gb_row, gb_bcast)
         norm_scaled = _rmsnorm_in_sbuf(b_sb, ew_bcast, eps)
+
+        # Stage 2: residual gate (b_sb & ew_bcast are now dead -> peak <= 128 KiB/partition).
+        gb_row = nl.ndarray((1, H), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.dma_copy(dst=gb_row, src=gate_b[0:1, 0:H])
+        r_sb = _load_fp32_tile(residual, s, t, H)
+        gb_bcast = nl.ndarray((t, H), dtype=nl.float32, buffer=nl.sbuf)
+        _broadcast_row(gb_row, gb_bcast)
         res_scaled = nl.ndarray((t, H), dtype=nl.float32, buffer=nl.sbuf)
         nisa.tensor_tensor(dst=res_scaled, data1=r_sb, data2=gb_bcast, op=nl.multiply)
         y = nl.ndarray((t, H), dtype=nl.float32, buffer=nl.sbuf)
@@ -155,32 +161,37 @@ def ergo_post_norm_gate_pre_norm_kernel(branch, residual, post_w, gate_a, gate_b
     lo, hi = _shard_rows(T)
     if lo == hi:
         return hidden_out, normed_out
-    pw_row = nl.ndarray((1, H), dtype=nl.float32, buffer=nl.sbuf)
-    ga_row = nl.ndarray((1, H), dtype=nl.float32, buffer=nl.sbuf)
-    gb_row = nl.ndarray((1, H), dtype=nl.float32, buffer=nl.sbuf)
-    pre_row = nl.ndarray((1, H), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.dma_copy(dst=pw_row, src=post_w[0:1, 0:H])
-    nisa.dma_copy(dst=ga_row, src=gate_a[0:1, 0:H])
-    nisa.dma_copy(dst=gb_row, src=gate_b[0:1, 0:H])
-    nisa.dma_copy(dst=pre_row, src=pre_w[0:1, 0:H])
-    eff_w_row = nl.ndarray((1, H), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.tensor_tensor(dst=eff_w_row, data1=pw_row, data2=ga_row, op=nl.multiply)
     for s in range(lo, hi, P_TILE):
         t = min(P_TILE, hi - s)
+        # Stage 1: post-norm on branch (defer residual/gate_b/pre_w loads to stay <= 160 KiB/partition).
+        pw_row = nl.ndarray((1, H), dtype=nl.float32, buffer=nl.sbuf)
+        ga_row = nl.ndarray((1, H), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.dma_copy(dst=pw_row, src=post_w[0:1, 0:H])
+        nisa.dma_copy(dst=ga_row, src=gate_a[0:1, 0:H])
+        eff_w_row = nl.ndarray((1, H), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_tensor(dst=eff_w_row, data1=pw_row, data2=ga_row, op=nl.multiply)
         b_sb = _load_fp32_tile(branch, s, t, H)
-        r_sb = _load_fp32_tile(residual, s, t, H)
         ew_bcast = nl.ndarray((t, H), dtype=nl.float32, buffer=nl.sbuf)
-        gb_bcast = nl.ndarray((t, H), dtype=nl.float32, buffer=nl.sbuf)
-        pre_bcast = nl.ndarray((t, H), dtype=nl.float32, buffer=nl.sbuf)
         _broadcast_row(eff_w_row, ew_bcast)
-        _broadcast_row(gb_row, gb_bcast)
-        _broadcast_row(pre_row, pre_bcast)
         norm_scaled = _rmsnorm_in_sbuf(b_sb, ew_bcast, eps)
+
+        # Stage 2: residual gate + store FP32 hidden_out.
+        gb_row = nl.ndarray((1, H), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.dma_copy(dst=gb_row, src=gate_b[0:1, 0:H])
+        r_sb = _load_fp32_tile(residual, s, t, H)
+        gb_bcast = nl.ndarray((t, H), dtype=nl.float32, buffer=nl.sbuf)
+        _broadcast_row(gb_row, gb_bcast)
         res_scaled = nl.ndarray((t, H), dtype=nl.float32, buffer=nl.sbuf)
         nisa.tensor_tensor(dst=res_scaled, data1=r_sb, data2=gb_bcast, op=nl.multiply)
         h_fp32 = nl.ndarray((t, H), dtype=nl.float32, buffer=nl.sbuf)
         nisa.tensor_tensor(dst=h_fp32, data1=norm_scaled, data2=res_scaled, op=nl.add)
         nisa.dma_copy(dst=hidden_out[nl.ds(s, t), 0:H], src=h_fp32)
+
+        # Stage 3: pre-FFN RMSNorm + BF16 cast (all Stage 1/2 tiles are dead).
+        pre_row = nl.ndarray((1, H), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.dma_copy(dst=pre_row, src=pre_w[0:1, 0:H])
+        pre_bcast = nl.ndarray((t, H), dtype=nl.float32, buffer=nl.sbuf)
+        _broadcast_row(pre_row, pre_bcast)
         n_fp32 = _rmsnorm_in_sbuf(h_fp32, pre_bcast, eps)
         n_bf16 = nl.ndarray((t, H), dtype=nl.bfloat16, buffer=nl.sbuf)
         nisa.tensor_copy(dst=n_bf16, src=n_fp32)

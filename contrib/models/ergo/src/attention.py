@@ -832,7 +832,8 @@ class ErgoAttention(nn.Module):
     def _prefill_o_proj(self, out):
         if _OPROJ_FP32_OUT and self.world_size > 1 and _reduce.fp32_reduce(False):
             out32 = NF.o_proj(out.unsqueeze(0), self.o_proj_weight, None, output_dtype=torch.float32).squeeze(0)
-            return _reduce.reduce_scatter_f32(self.tp_group, out32, out.dtype, dim=0)
+            out_dt = torch.float32 if getattr(self, "fp32_collectives", False) else out.dtype
+            return _reduce.reduce_scatter_f32(self.tp_group, out32, out_dt, dim=0)
         out = NF.o_proj(out.unsqueeze(0), self.o_proj_weight, None).squeeze(0)
         if self.world_size > 1:
             if getattr(self, "fp32_collectives", False):
@@ -1287,9 +1288,10 @@ class ErgoAttention(nn.Module):
         if swa_single_pass:
             # Single-pass SWA KV write: gather active K_new/V_new back to flat row order
             # via block_dst (padding rows point to null block 0 via slot_mapping).
+            # K_new/V_new from _attention_decode_call are already prescaled when fp8_kv=True.
             k_rows = _safe_index_select_0(K_new.permute(1, 2, 0).reshape(B * S, self.head_dim), dst_idx)
             v_rows = _safe_index_select_0(V_new.reshape(B * S, self.head_dim), dst_idx)
-            self._write_kv(k_rows, v_rows, slot_mapping, block_size, verify_rows=True)
+            self._write_kv(k_rows, v_rows, slot_mapping, block_size, prescaled=fp8_kv, verify_rows=True)
         elif not verify:  # a verify block already wrote its K/V before the read
             # New tokens: K_new [D, B, S], V_new [B, 1, S, D] -> rows in (b, s) order.
             k_rows = K_new.permute(1, 2, 0).reshape(B * S, self.head_dim)

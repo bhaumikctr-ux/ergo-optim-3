@@ -291,7 +291,9 @@ def local_dense_routing(
     if rank is None:
         start = torch.tensor(tp_group.rank_in_group * num_local, dtype=ids.dtype, device=ids.device)
     else:
-        start = rank.to(device=ids.device, dtype=ids.dtype).reshape(()) * num_local
+        # Keep rank_in_group_tensor 1-D (1,) to prevent torch.compile from constant-folding
+        # a 0-D scalar per rank under chunked prefill (SPMD invariant).
+        start = rank.to(device=ids.device, dtype=ids.dtype) * num_local
     local_ids = start + torch.arange(num_local, dtype=ids.dtype, device=ids.device)
     match = ids.unsqueeze(-1) == local_ids  # [T, k, El]
     return (weights.unsqueeze(-1) * match.to(weights.dtype)).sum(dim=1)
@@ -577,6 +579,11 @@ class ErgoMoE(nn.Module):
 
     def _routed_tkg_rows(self, x: torch.Tensor, comb: torch.Tensor) -> torch.Tensor:
         """33..256 rows in one kernel call: each busy expert's weights are read once. fp32 ``[T, H]``."""
+        # At production hidden dim (H >= 4096), ergo_moe_tkg_rows_kernel keeps NT tiles of
+        # y_half/y_send pinned to partitions 0..31, exceeding Trn2's 192 KiB/partition SBUF
+        # for T > 128 (194-210 KiB at T=192..256). Fall back to blocksparse cleanly.
+        if x.shape[0] > _DENSE4_MAX_T and x.shape[1] >= 4096:
+            return self._routed_blocksparse(x, comb)
         from .kernels.moe_tkg_rows import ergo_moe_tkg_rows_kernel
 
         return self._routed_busy_experts(x, comb, ergo_moe_tkg_rows_kernel)
@@ -811,26 +818,40 @@ class ErgoMoE(nn.Module):
             and self.up_weight.shape[2] >= 1024
             and self.up_weight.shape[2] % 1024 == 0
         ):
-            from .kernels.moe_cte_fp8_opt import ergo_moe_cte_fp8_opt_kernel
+            from .kernels.moe_cte_fp8_opt import (
+                SBUF_BUDGET,
+                ergo_moe_cte_fp8_opt_kernel,
+                fp8_cte_opt_sbuf_bytes,
+            )
 
             # For T <= 512 (mean 16 tokens/expert at E=256, top_k=8), omit the B=512
             # loop (_body_512) to avoid ~96 static DMA descriptors x 63 MoE layers in
             # the sub-chunk prefill NEFF while preserving exact numerical output.
             max_block_tiles = 2 if x.shape[0] <= 512 else 4
-            out = wrap_nki(ergo_moe_cte_fp8_opt_kernel)[2](
-                hidden_states=x,
-                comb=comb.contiguous(),
-                up_weight=self.up_weight,
-                up_scale=self.up_scale,
-                down_weight=self.down_weight,
-                down_scale=self.down_scale,
-                expert_norm=self.expert_norm,
-                eps=self.eps,
-                dge=tkg_dge_mode(),
-                max_block_tiles=max_block_tiles,
-            )
-            out = out[0] if isinstance(out, (tuple, list)) else out
-            return out.float()
+            if (
+                fp8_cte_opt_sbuf_bytes(
+                    x.shape[0],
+                    x.shape[1],
+                    self.up_weight.shape[2],
+                    comb.shape[1],
+                    max_block_tiles=max_block_tiles,
+                )
+                <= SBUF_BUDGET
+            ):
+                out = wrap_nki(ergo_moe_cte_fp8_opt_kernel)[2](
+                    hidden_states=x,
+                    comb=comb.contiguous(),
+                    up_weight=self.up_weight,
+                    up_scale=self.up_scale,
+                    down_weight=self.down_weight,
+                    down_scale=self.down_scale,
+                    expert_norm=self.expert_norm,
+                    eps=self.eps,
+                    dge=tkg_dge_mode(),
+                    max_block_tiles=max_block_tiles,
+                )
+                out = out[0] if isinstance(out, (tuple, list)) else out
+                return out.float()
 
         import vllm_neuron.functional as NF
 
