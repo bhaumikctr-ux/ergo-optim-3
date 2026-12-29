@@ -751,20 +751,43 @@ class ErgoMoE(nn.Module):
         from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
 
         if self.mxfp4_cte_opt:
-            from .kernels.moe_cte_mx_opt import ergo_moe_cte_mx_opt_kernel
-
-            out = wrap_nki(ergo_moe_cte_mx_opt_kernel)[2](
-                hidden_states=x,
-                comb=comb.contiguous(),
-                up_codes=self.up_codes,
-                up_sc=self.up_sc,
-                dn_codes=self.dn_codes,
-                dn_sc=self.dn_sc,
-                expert_norm=self.expert_norm,
-                eps=self.eps,
+            from .kernels.moe_cte_mx_opt import (
+                SBUF_BUDGET,
+                cte_opt_sbuf_bytes,
+                ergo_moe_cte_mx_opt_kernel,
             )
-            out = out[0] if isinstance(out, (tuple, list)) else out
-            return out.float()
+
+            T, H = x.shape
+            I = self.dn_codes.shape[1]
+            # For T <= 512 (mean 16 tokens/expert at E=256, top_k=8), omit the B=512
+            # loop (_body_512) to avoid ~96 static DMA descriptors x 63 MoE layers and
+            # drop loop SBUF from 184.88 -> 164.85 KiB while preserving exact output.
+            max_block_tiles = 2 if T <= 512 else 4
+            if (
+                H % 1024 == 0
+                and I % 1024 == 0
+                and cte_opt_sbuf_bytes(
+                    T,
+                    H,
+                    I,
+                    comb.shape[1],
+                    max_block_tiles=max_block_tiles,
+                )
+                <= SBUF_BUDGET
+            ):
+                out = wrap_nki(ergo_moe_cte_mx_opt_kernel)[2](
+                    hidden_states=x,
+                    comb=comb.contiguous(),
+                    up_codes=self.up_codes,
+                    up_sc=self.up_sc,
+                    dn_codes=self.dn_codes,
+                    dn_sc=self.dn_sc,
+                    expert_norm=self.expert_norm,
+                    eps=self.eps,
+                    max_block_tiles=max_block_tiles,
+                )
+                out = out[0] if isinstance(out, (tuple, list)) else out
+                return out.float()
 
         import vllm_neuron.functional as NF
         from .kernels.moe_cte_mx import ergo_moe_cte_mx_kernel
@@ -964,7 +987,11 @@ class ErgoMoE(nn.Module):
         if self.experts_mxfp4:
             if path == "reference":
                 return self._routed_reference_mx(x, comb)
-            if self.mxfp4_mid_t and _MXFP4_MID_T_MIN <= x.shape[0] <= _ROWS_MAX_T:
+            if (
+                self.mxfp4_mid_t
+                and _MXFP4_MID_T_MIN <= x.shape[0] <= _ROWS_MAX_T
+                and self.num_local <= 8
+            ):
                 return self._routed_mx_mid_t(x, comb)
             if x.shape[0] >= _PREFILL_MIN_T:
                 return self._routed_blocksparse_mx(x, comb)
