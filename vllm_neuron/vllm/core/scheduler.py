@@ -613,6 +613,16 @@ class NeuronScheduler(Scheduler):
             "interleave_min_decode_concurrency": _scheduler_option(
                 neuron_config, "interleave_min_decode_concurrency", 1
             ),
+            # Stage 1 opt-in throughput scheduler controls (all default False).
+            "interleave_subchunk_guard": _scheduler_option(
+                neuron_config, "interleave_subchunk_guard", False
+            ),
+            "waiting_fit_first": _scheduler_option(
+                neuron_config, "waiting_fit_first", False
+            ),
+            "prioritize_completed_kv_holding": _scheduler_option(
+                neuron_config, "prioritize_completed_kv_holding", False
+            ),
         }
         # request id -> (uncached prompt tokens, scheduler clock when looked up).
         self._uncached_tokens: dict[str, tuple[int, float]] = {}
@@ -633,11 +643,12 @@ class NeuronScheduler(Scheduler):
         self.prefill_pass_refusals: dict[str, int] = {}
         self._pass_logged_at: float | None = None
         self._cache_version = CacheVersion()
-        # request id -> (cached prompt tokens, cache version, time of the lookup)
-        self._hit_memo: dict[str, tuple[int, tuple[int, int], float]] = {}
+        # request id -> (cached prompt tokens, hbm prompt tokens, cache version, time of lookup)
+        self._hit_memo: dict[str, tuple[int, int, tuple[int, int], float]] = {}
         self._arrival_no = 0
         self._arrival: dict[str, int] = {}
         self._skip_needs: dict[str, tuple[int, ...]] = {}
+        self._fit_deferred: set[str] = set()
         self._protected: tuple | None = None
         self._protected_at = 0.0
         self.hit_first_blocks_protected = 0
@@ -775,21 +786,27 @@ class NeuronScheduler(Scheduler):
         ):
             if not value >= 0:
                 raise ValueError(f"{key} must be >= 0, got {value}")
-        raw_itl_guard = options.get("interleave_itl_guard", False)
-        if isinstance(raw_itl_guard, bool):
-            itl_guard = raw_itl_guard
-        elif isinstance(raw_itl_guard, (int, float)) and raw_itl_guard in (0, 1):
-            itl_guard = bool(raw_itl_guard)
-        else:
-            sval = str(raw_itl_guard).strip().lower()
+        def _parse_bool_opt(key: str, default: bool = False) -> bool:
+            raw = options.get(key, default)
+            if isinstance(raw, bool):
+                return raw
+            if isinstance(raw, (int, float)) and raw in (0, 1):
+                return bool(raw)
+            sval = str(raw).strip().lower()
             if sval in ("1", "true", "yes", "on"):
-                itl_guard = True
-            elif sval in ("0", "false", "no", "off", ""):
-                itl_guard = False
-            else:
-                raise ValueError(
-                    f"interleave_itl_guard must be boolean (0/1/true/false), got {raw_itl_guard!r}"
-                )
+                return True
+            if sval in ("0", "false", "no", "off", ""):
+                return False
+            raise ValueError(
+                f"{key} must be boolean (0/1/true/false), got {raw!r}"
+            )
+
+        itl_guard = _parse_bool_opt("interleave_itl_guard", False)
+        itl_subchunk_guard = _parse_bool_opt("interleave_subchunk_guard", False)
+        waiting_fit_first = _parse_bool_opt("waiting_fit_first", False)
+        prioritize_kv_holding = _parse_bool_opt(
+            "prioritize_completed_kv_holding", False
+        )
         itl_guard_osl = int(options.get("interleave_itl_guard_osl", 200))
         if itl_guard_osl < 1:
             raise ValueError(
@@ -836,6 +853,9 @@ class NeuronScheduler(Scheduler):
         self.interleave_max_decode_steps = itl_max_steps
         self.interleave_subchunk_tokens = itl_subchunk
         self.interleave_min_decode_concurrency = itl_min_conc
+        self.interleave_subchunk_guard = itl_subchunk_guard
+        self.waiting_fit_first = waiting_fit_first
+        self.prioritize_completed_kv_holding = prioritize_kv_holding
 
     def _log_scheduler_options(self) -> None:
         if self.prefill_chunks_per_decode_step:
@@ -1106,16 +1126,76 @@ class NeuronScheduler(Scheduler):
             host += int(getattr(child, "host_cache_version", 0) or 0)
         return (self._cache_version.value, host)
 
+    def _prefix_hit_pair(self, req) -> tuple[int, int]:
+        """Return ``(total_hit_tokens, hbm_hit_tokens)`` for ``req`` in a single lookup."""
+        self.hit_first_lookups += 1
+        if not (self._lookup_enabled(req) and req.block_hashes):
+            return (0, 0)
+        hbm = int(
+            self.kv_cache_manager.coordinator.find_longest_cache_hit(
+                req.block_hashes, req.num_tokens - 1
+            )[1]
+        )
+        return (hbm + self._host_hit_tokens(req, hbm), hbm)
+
     def _prefix_hit_tokens(self, req) -> int:
         """Prompt tokens of req that are cached: the HBM prefix hit plus the
         host-tier hit past it."""
-        self.hit_first_lookups += 1
-        if not (self._lookup_enabled(req) and req.block_hashes):
-            return 0
-        hbm = self.kv_cache_manager.coordinator.find_longest_cache_hit(
-            req.block_hashes, req.num_tokens - 1
-        )[1]
-        return hbm + self._host_hit_tokens(req, hbm)
+        return self._prefix_hit_pair(req)[0]
+
+    def _fit_first_pool_geometry(self) -> tuple[int, int, int, int, int]:
+        """Return ``(free_global, global_tok_per_blk, free_sliding, sliding_window, sliding_tok_per_blk)``.
+
+        Subtracts ``watermark_blocks`` from ``free_global`` and inspects ``kv_cache_config``
+        so hybrid models (e.g. Ergo global block 32 * DCP vs sliding block 16) compute
+        exact per-pool block needs without extra cache lookups.
+        """
+        manager = getattr(self, "kv_cache_manager", None)
+        if manager is None:
+            return (0, 1, 0, 0, 1)
+        free_pools = self._free_kv_blocks()
+        watermark = int(getattr(manager, "watermark_blocks", 0) or 0)
+        free_global = max(0, int(free_pools[0]) - watermark) if free_pools else 0
+
+        dcp_stride = max(1, int(getattr(self, "_dcp_stride", 1) or 1))
+        cache_cfg = getattr(getattr(self, "vllm_config", None), "cache_config", None)
+        base_bs = max(1, int(getattr(cache_cfg, "block_size", 16) or 16))
+        dcp_size = max(
+            1,
+            int(
+                getattr(
+                    getattr(getattr(self, "vllm_config", None), "parallel_config", None),
+                    "decode_context_parallel_size",
+                    1,
+                )
+                or 1
+            ),
+        )
+        global_tok_per_blk = max(1, base_bs * dcp_size, dcp_stride)
+        sliding_window = 0
+        sliding_tok_per_blk = base_bs
+
+        kv_cfg = getattr(self, "kv_cache_config", None)
+        groups = getattr(kv_cfg, "kv_cache_groups", None) or ()
+        for g in groups:
+            spec = getattr(g, "kv_cache_spec", None)
+            if spec is None:
+                continue
+            bs = int(getattr(spec, "block_size", 0) or 0)
+            sw = int(getattr(spec, "sliding_window", 0) or 0)
+            if sw > 0:
+                sliding_window = max(sliding_window, sw)
+                if bs > 0:
+                    sliding_tok_per_blk = bs
+            elif bs > 0:
+                global_tok_per_blk = max(1, bs * dcp_size)
+
+        coordinator = getattr(manager, "coordinator", None)
+        sliding_pool = getattr(coordinator, "sliding_pool", None)
+        free_sliding = (
+            max(0, int(free_pools[-1])) if (sliding_pool is not None and len(free_pools) > 1) else -1
+        )
+        return (free_global, global_tok_per_blk, free_sliding, sliding_window, sliding_tok_per_blk)
 
     def _within_skip(self, req, now: float) -> bool:
         """Whether req has waited less than waiting_skip_s: others may still
@@ -1167,20 +1247,29 @@ class NeuronScheduler(Scheduler):
         self._skip_needs = {
             rid: need for rid, need in self._skip_needs.items() if rid in waiting_ids
         }
+        fit_deferred = getattr(self, "_fit_deferred", None)
+        if fit_deferred is None:
+            fit_deferred = self._fit_deferred = set()
+        else:
+            fit_deferred.intersection_update(waiting_ids)
         if "ttft_guard" in self._optional_failed:
             self._track_waiting()
         if len(movable) < 2:
             self._hit_memo = {}
+            fit_deferred.clear()
             return
         now = self._clock()
         version = self._hit_cache_version()
-        live: dict[str, tuple[int, tuple[int, int], float]] = {}
+        live: dict[str, tuple[int, int, tuple[int, int], float]] = {}
         for req in movable:
             entry = self._hit_memo.get(req.request_id)
-            if entry is None or (
-                entry[1] != version and now - entry[2] >= HIT_LOOKUP_KEEP_S
+            if (
+                entry is None
+                or len(entry) != 4
+                or (entry[2] != version and now - entry[3] >= HIT_LOOKUP_KEEP_S)
             ):
-                entry = (self._prefix_hit_tokens(req), version, now)
+                total_hit, hbm_hit = self._prefix_hit_pair(req)
+                entry = (total_hit, hbm_hit, version, now)
             live[req.request_id] = entry
         self._hit_memo = live
         age = self.waiting_order_age_s
@@ -1196,14 +1285,62 @@ class NeuronScheduler(Scheduler):
                 elif self._within_skip(req, now):
                     passed.add(rid)
 
+        fit_first = bool(getattr(self, "waiting_fit_first", False))
+        fit_unfit: set[str] = set()
+        if fit_first:
+            (
+                free_global,
+                global_tok_per_blk,
+                free_sliding,
+                sliding_window,
+                sliding_tok_per_blk,
+            ) = self._fit_first_pool_geometry()
+            fit_skip_cap = min(self.waiting_skip_s, 2 * age) if age > 0 else self.waiting_skip_s
+            for req in movable:
+                rid = req.request_id
+                if rid in passed:
+                    continue
+                waited = now - seen.get(rid, now)
+                # Respect the 2 * waiting_order_age_s starvation ceiling and waiting_skip_s.
+                if (age and waited >= 2 * age) or not (
+                    fit_skip_cap > 0 and waited < fit_skip_cap
+                ):
+                    continue
+                hbm_hit = live[rid][1]
+                uncached_hbm = max(0, int(req.num_prompt_tokens) - hbm_hit)
+                need_global = (
+                    (uncached_hbm + global_tok_per_blk - 1) // global_tok_per_blk
+                    if uncached_hbm > 0
+                    else 0
+                )
+                unfit = need_global > free_global
+                if not unfit and free_sliding >= 0 and sliding_window > 0:
+                    sw_tokens = min(int(req.num_prompt_tokens), sliding_window)
+                    need_sliding = (
+                        (sw_tokens + sliding_tok_per_blk - 1) // sliding_tok_per_blk
+                        if sw_tokens > 0
+                        else 0
+                    )
+                    if need_sliding > free_sliding:
+                        unfit = True
+                if unfit:
+                    fit_unfit.add(rid)
+        fit_deferred.clear()
+        fit_deferred.update(fit_unfit)
+
         def key(req):
             rid = req.request_id
             if rid in passed:
-                return (3, 0, arrival.get(rid, last))
+                return (4, 0, arrival.get(rid, last))
             waited = now - seen.get(rid, now)
             if age and waited >= 2 * age:
                 # Oldest first: a request that hits keep passing cannot wait longer.
                 return (0, 0, arrival.get(rid, last))
+            if rid in fit_unfit:
+                # Proactively demote prompts whose HBM block need exceeds current free
+                # blocks behind fitting requests (while keeping them ahead of refused
+                # requests and protected from LRU eviction via _fit_deferred).
+                return (3, -live[rid][0], arrival.get(rid, last))
             return (
                 1 if age and waited >= age else 2,
                 -live[rid][0],
@@ -1486,8 +1623,11 @@ class NeuronScheduler(Scheduler):
         eligible = [req for req in self.waiting if self._hit_first_eligible(req)]
         if not eligible:
             return
+        fit_deferred = getattr(self, "_fit_deferred", ())
         want = [eligible[0]] + [
-            req for req in eligible[1:] if req.request_id in self._skip_needs
+            req
+            for req in eligible[1:]
+            if req.request_id in self._skip_needs or req.request_id in fit_deferred
         ]
         pool = manager.block_pool
         stamp = (
@@ -1618,6 +1758,7 @@ class NeuronScheduler(Scheduler):
             self.decode_target_s,
             self.interleave_itl_guard,
             self.interleave_subchunk_tokens,
+            getattr(self, "interleave_subchunk_guard", False),
         )
         try:
             for line in text.splitlines():
@@ -1647,6 +1788,7 @@ class NeuronScheduler(Scheduler):
             self.decode_target_s,
             self.interleave_itl_guard,
             self.interleave_subchunk_tokens,
+            getattr(self, "interleave_subchunk_guard", False),
         )
         if new != old:
             # A new turn starts under the new options.
@@ -1841,6 +1983,43 @@ class NeuronScheduler(Scheduler):
             return max(1.0, als[len(als) // 4])
         return max(1.0, float(self._decode_tokens_ema or 1.0))
 
+    def _resolve_interleave_subchunk_bucket(self, *, warn: bool = False) -> int | None:
+        """Return the smallest compiled DCP-aligned prefill bucket >= ``interleave_subchunk_tokens``
+        and strictly below ``max_num_batched_tokens``, or ``None`` if unavailable."""
+        requested = int(getattr(self, "interleave_subchunk_tokens", 0) or 0)
+        if requested <= 0 or getattr(self, "_pack", 1) > 1:
+            return None
+        max_budget = int(self.scheduler_config.max_num_batched_tokens)
+        dcp_stride = max(1, int(getattr(self, "_dcp_stride", 1)))
+        buckets = sorted(getattr(self, "num_batched_tokens_buckets", None) or ())
+        if buckets:
+            cap = next(
+                (
+                    b
+                    for b in buckets
+                    if b >= requested and b < max_budget and b % dcp_stride == 0
+                ),
+                None,
+            )
+            if cap is None:
+                if warn and not getattr(self, "_subchunk_warned", False):
+                    logger.warning(
+                        "interleave_subchunk_tokens=%d has no compiled smaller DCP-aligned "
+                        "prefill bucket in %s (dcp_stride=%d); keeping full chunk %d. "
+                        "Set VLLM_NEURON_PREFILL_TAIL_BUCKETS=%d to enable sub-chunking.",
+                        requested,
+                        buckets,
+                        dcp_stride,
+                        max_budget,
+                        requested,
+                    )
+                    self._subchunk_warned = True
+                return None
+            return cap
+        if requested >= max_budget or requested % dcp_stride != 0:
+            return None
+        return requested
+
     def _interleave_decode_should_end(self, running_decodes: list[Request]) -> bool:
         """Decide whether the current interleaved decode turn should yield to prefill.
 
@@ -1852,8 +2031,14 @@ class NeuronScheduler(Scheduler):
              drain prefills and recover TTFT / decode concurrency.
           2. Risk-deferring: if any young request (``OSL <= interleave_itl_guard_osl``)
              would cross ``target`` under a full prefill chunk (and ``ttft_guard`` is not
-             active and concurrency >= ``interleave_min_decode_concurrency``), hold the
-             decode turn up to ``interleave_max_decode_steps``.
+             active and concurrency >= ``interleave_min_decode_concurrency``):
+             - If ``interleave_subchunk_guard`` is enabled and a compiled sub-chunk
+               bucket's EMA ``pre_sub`` is measured, check whether every young request
+               stays ``<= target`` under ``prefill_chunks_per_decode_step * pre_sub``.
+               If all young requests are safe under the sub-chunk turn, yield on the
+               ``pre_sub``-budgeted P25-AL cadence instead of stalling up to
+               ``interleave_max_decode_steps``; otherwise hold up to
+               ``interleave_max_decode_steps``.
           3. Otherwise, use the P25-acceptance-length target step budget.
         """
         if not getattr(self, "interleave_itl_guard", False):
@@ -1886,13 +2071,39 @@ class NeuronScheduler(Scheduler):
             yield_floor = max(self.decode_steps_per_prefill, 2)
             return self._interleave_decode_steps >= yield_floor
 
-        # 2. Risk-deferring: hold decode turn up to interleave_max_decode_steps to protect
-        #    young short-OSL requests from prefill phase-quantization spikes.
+        # 2. Risk-deferring: protect young short-OSL requests from prefill phase-quantization spikes.
         if (
             young_at_risk
             and not self._ttft_guard_on
             and len(running_decodes) >= self.interleave_min_decode_concurrency
         ):
+            if getattr(self, "interleave_subchunk_guard", False):
+                sub_cap = self._resolve_interleave_subchunk_bucket(warn=False)
+                pre_sub = (
+                    self._prefill_bucket_time_ema.get(sub_cap)
+                    if sub_cap is not None
+                    else None
+                )
+                if pre_sub is not None and pre_sub > 0:
+                    pre_sub_turn = self.prefill_chunks_per_decode_step * pre_sub
+                    young_at_risk_sub = False
+                    for req in running_decodes:
+                        if int(getattr(req, "num_output_tokens", 0)) > guard_osl:
+                            continue
+                        proj_sub = self._projected_itl_after(req, now, pre_sub_turn)
+                        if proj_sub is not None and proj_sub > target:
+                            young_at_risk_sub = True
+                            break
+                    if not young_at_risk_sub:
+                        al_p25 = self._interleave_p25_al(running_decodes)
+                        need_sub = pre_sub_turn / max(
+                            0.25 * dec, target * al_p25 - dec
+                        )
+                        m_sub = max(
+                            self.decode_steps_per_prefill,
+                            min(self.interleave_max_decode_steps, math.ceil(need_sub)),
+                        )
+                        return self._interleave_decode_steps >= m_sub
             return self._interleave_decode_steps >= self.interleave_max_decode_steps
 
         # 3. Baseline P25-acceptance-length step budget.
@@ -1930,37 +2141,9 @@ class NeuronScheduler(Scheduler):
         if pre_full is None:
             return None
 
-        max_budget = int(self.scheduler_config.max_num_batched_tokens)
-        dcp_stride = max(1, int(getattr(self, "_dcp_stride", 1)))
-        requested = int(self.interleave_subchunk_tokens)
-        buckets = sorted(getattr(self, "num_batched_tokens_buckets", None) or ())
-        if buckets:
-            cap = next(
-                (
-                    b
-                    for b in buckets
-                    if b >= requested and b < max_budget and b % dcp_stride == 0
-                ),
-                None,
-            )
-            if cap is None:
-                if not getattr(self, "_subchunk_warned", False):
-                    logger.warning(
-                        "interleave_subchunk_tokens=%d has no compiled smaller DCP-aligned "
-                        "prefill bucket in %s (dcp_stride=%d); keeping full chunk %d. "
-                        "Set VLLM_NEURON_PREFILL_TAIL_BUCKETS=%d to enable sub-chunking.",
-                        requested,
-                        buckets,
-                        dcp_stride,
-                        max_budget,
-                        requested,
-                    )
-                    self._subchunk_warned = True
-                return None
-        else:
-            if requested >= max_budget or requested % dcp_stride != 0:
-                return None
-            cap = requested
+        cap = self._resolve_interleave_subchunk_bucket(warn=True)
+        if cap is None:
+            return None
 
         now = self._clock()
         guard_osl = self.interleave_itl_guard_osl
@@ -4159,13 +4342,59 @@ class NeuronScheduler(Scheduler):
         # Step 4: Delegate to parent scheduler (sync or async)
         # The base admits waiting requests against max_num_active_reqs but
         # asserts len(running) <= max_num_running_reqs, so lower both.
+        prioritize_kv_holding = bool(
+            getattr(self, "prioritize_completed_kv_holding", False)
+        )
+        ready_kv_holding: list[Request] = []
+        if prioritize_kv_holding and self.kv_holding_waiting:
+            finished_kv_ids = self.finished_recving_kv_req_ids
+            still_loading: list[Request] = []
+            for req in self.kv_holding_waiting:
+                if req.request_id in finished_kv_ids:
+                    ready_kv_holding.append(req)
+                else:
+                    still_loading.append(req)
+            if ready_kv_holding and still_loading:
+                # Mutate in-place to preserve vLLM's FCFSRequestQueue subclass!
+                self.kv_holding_waiting.clear()
+                self.kv_holding_waiting.extend(ready_kv_holding)
+                self.kv_holding_waiting.extend(still_loading)
+
         original_max_num_running_reqs = self.max_num_running_reqs
         original_max_num_active_reqs = self.max_num_active_reqs
+        pass1_hide_waiting = False
         if max_num_running_reqs_override is not None:
             self.max_num_running_reqs = max_num_running_reqs_override
             self.max_num_active_reqs = min(
                 original_max_num_active_reqs, max_num_running_reqs_override
             )
+            # Opt-in pass-1 promotion for already-completed kv_holding_waiting waiters
+            # (strictly Branch 3.2: not self.running, never while an ongoing prefill runs).
+            # Hides self.waiting during this pass so ready kv_holding waiters are neither
+            # blocked by an unschedulable waiting[0] nor allowed to over-admit past
+            # original_max_num_active_reqs at full capacity (e.g. 23+1=24).
+            if (
+                prioritize_kv_holding
+                and prefill_only_step
+                and not self.running
+                and cap_deferred_admission
+                and max_num_running_reqs_override > 0
+                and ready_kv_holding
+                and self._pass_only is None
+            ):
+                max_active_room = max(
+                    0,
+                    original_max_num_active_reqs
+                    - len(running_holdback)
+                    - (aside is not None),
+                )
+                promo_slots = min(max_num_running_reqs_override, max_active_room)
+                if promo_slots > 0:
+                    self.max_num_running_reqs = promo_slots
+                    self.max_num_active_reqs = promo_slots + len(
+                        self.kv_holding_waiting
+                    )
+                    pass1_hide_waiting = bool(self.waiting)
         else:
             # Reduce capacity by hidden requests so base scheduler doesn't
             # over-admit. Without this, the base scheduler sees self.running
@@ -4183,6 +4412,9 @@ class NeuronScheduler(Scheduler):
             self._share_verify_rows()
         self._pack_cut_stride = self._dcp_stride if self._pack > 1 and prefill_only_step else 0
         hidden_from_pass = self._hide_from_pass() if self._pass_only else None
+        pass1_saved_waiting = list(self.waiting) if pass1_hide_waiting else None
+        if pass1_hide_waiting:
+            self.waiting.clear()
         chunk_cap = self._interleave_prefill_chunk_cap(
             prefill_only_step, running_holdback
         )
@@ -4191,6 +4423,8 @@ class NeuronScheduler(Scheduler):
             with self._prefill_chunk_budget(prefill_only_step, chunk_cap=chunk_cap):
                 scheduler_output = self._call_base_schedule(throttle_prefills)
         finally:
+            if pass1_saved_waiting is not None:
+                self.waiting.extend(pass1_saved_waiting)
             if hidden_from_pass is not None:
                 self._restore_after_pass(hidden_from_pass)
             self._pack_cut_stride = 0
@@ -4221,8 +4455,21 @@ class NeuronScheduler(Scheduler):
                 and not self._scheduler_output_has_kv_work(scheduler_output)
             )
 
+        waiting_refusal_blocked_ready_kv = (
+            prioritize_kv_holding
+            and bool(ready_kv_holding)
+            and prefill_only_step
+            and scheduler_output.total_num_scheduled_tokens == 0
+            and not self.running
+            and self._failed_kv_allocation is not None
+            and any(r is self._failed_kv_allocation[0] for r in self.waiting)
+            and len(self.kv_holding_waiting) <= kv_holding_before
+            and not self._scheduler_output_has_kv_work(scheduler_output)
+        )
+
         if (
-            _is_stalled_empty_prefill()
+            (_is_stalled_empty_prefill() or waiting_refusal_blocked_ready_kv)
+            and not pass1_hide_waiting
             and cap_deferred_admission
             and max_num_running_reqs_override is not None
             and max_num_running_reqs_override > 0
@@ -4247,7 +4494,9 @@ class NeuronScheduler(Scheduler):
             prev_active = min(
                 original_max_num_active_reqs, max_num_running_reqs_override
             )
-            if promo_slots > 0 and widened_active > prev_active:
+            if promo_slots > 0 and (
+                widened_active > prev_active or waiting_refusal_blocked_ready_kv
+            ):
                 self.max_num_running_reqs = promo_slots
                 self.max_num_active_reqs = widened_active
                 self._failed_kv_allocation = None
@@ -4255,7 +4504,10 @@ class NeuronScheduler(Scheduler):
                     self._dcp_stride if self._pack > 1 and prefill_only_step else 0
                 )
                 hidden_from_pass = self._hide_from_pass() if self._pass_only else None
-                hide_waiting = widened_active > max_active_room and bool(self.waiting)
+                hide_waiting = (
+                    widened_active > max_active_room
+                    or waiting_refusal_blocked_ready_kv
+                ) and bool(self.waiting)
                 saved_waiting = list(self.waiting) if hide_waiting else None
                 if hide_waiting:
                     self.waiting.clear()
