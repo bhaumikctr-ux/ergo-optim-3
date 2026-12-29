@@ -228,6 +228,9 @@ _NRTA_UNOBSERVABLE = "TRANSFER_UNOBSERVABLE"
 # Device runs at least this long whose host blocks are not consecutive are staged;
 # for a shorter run the host copy costs more than the DMAs it saves.
 _NRTA_STAGE_MIN_BLOCKS = 4
+# Opt-in (VLLM_NEURON_OFFLOAD_STORE_COALESCE=1): lower store staging threshold so
+# 512-token sub-chunks (2 blocks at DCP=8) stage cleanly instead of issuing per-block DMAs.
+_NRTA_STORE_COALESCE_STAGE_MIN_BLOCKS = 2
 # Page-locked host arena per worker for staged runs. A job whose staged rows do not
 # fit in the free part moves those runs without staging (one DMA per run).
 DEFAULT_NRTA_STAGING_BYTES = 512 << 20
@@ -633,6 +636,43 @@ class _NrtaJob:
     submit_start: float = 0.0
     submit_end: float = 0.0
     submit_thread: str = ""
+    # When VLLM_NEURON_OFFLOAD_STORE_COALESCE=1 merges multiple gate-open store
+    # jobs into one batched transfer, holds the constituent original jobs so
+    # every job_id still receives its own TransferResult and accounting.
+    coalesced_jobs: list["_NrtaJob"] = field(default_factory=list)
+
+
+def _job_constituents(job: _NrtaJob) -> list[_NrtaJob]:
+    """Return the original jobs carried by ``job`` (itself if not coalesced)."""
+    return job.coalesced_jobs if job.coalesced_jobs else [job]
+
+
+def _job_ids_str(job: _NrtaJob) -> str:
+    """Format job_id (plus coalesced constituent job_ids when merged) for error logs."""
+    subs = _job_constituents(job)
+    if len(subs) == 1:
+        return str(job.job_id)
+    return f"{job.job_id} (coalesced={[s.job_id for s in subs]})"
+
+
+def _job_block_sets(
+    job: _NrtaJob,
+) -> tuple[set[tuple[int, int]], set[int]]:
+    """Return ``(device_blocks, host_blocks)`` touched by ``job``.
+
+    Device blocks are keyed by ``(group_index, dev_id)`` because split pools have
+    independent device block ID spaces. Host blocks are keyed by flat ``host_id``
+    alone (ignoring ``group_index``) because under ``VLLM_NEURON_KV_SPLIT_POOL=1``
+    global and sliding pools share one flat ``0..num_chunks-1`` host buffer space.
+    """
+    devs: set[tuple[int, int]] = set()
+    hosts: set[int] = set()
+    for group_index, dev_ids, host_ids in job.groups:
+        for dev_id in dev_ids:
+            devs.add((group_index, int(dev_id)))
+        for host_id in host_ids:
+            hosts.add(int(host_id))
+    return devs, hosts
 
 
 class _XferDirection:
@@ -708,6 +748,10 @@ class _StagingPool:
     def num_bytes(self) -> int:
         return self._arena.numel()
 
+    def max_free_bytes(self) -> int:
+        """Largest currently free contiguous staging range (bytes); transfer thread only."""
+        return max((length for _, length in self._free), default=0)
+
     def acquire(self, num_bytes: int) -> torch.Tensor | None:
         size = -(-num_bytes // _STAGING_ALIGN_BYTES) * _STAGING_ALIGN_BYTES
         for index, (offset, free) in enumerate(self._free):
@@ -767,8 +811,10 @@ def _empty_unfilled(shape: tuple[int, int]) -> torch.Tensor:
     if num_bytes == 0:
         return torch.empty(shape, dtype=torch.int8, device="cpu")
     region = mmap.mmap(-1, num_bytes, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+    from vllm_neuron import envs
+
     no_huge_pages = getattr(mmap, "MADV_NOHUGEPAGE", None)  # Linux only
-    if no_huge_pages is not None:
+    if no_huge_pages is not None and not envs.VLLM_NEURON_OFFLOAD_HUGEPAGES:
         try:
             region.madvise(no_huge_pages)
         except OSError:
@@ -1476,11 +1522,17 @@ class NeuronCPUOffloadingWorker(OffloadingWorker):
         store_timeout_s: float,
     ) -> None:
         self._init_transfer_ops(staging_bytes)
+        from vllm_neuron import envs
+
+        self._store_coalesce: bool = bool(envs.VLLM_NEURON_OFFLOAD_STORE_COALESCE)
         self._lock = threading.Lock()
         self._pending: deque[_NrtaJob] = deque()
         # Touched by the transfer thread only.
         self._inflight: list[_NrtaJob] = []
         self._outstanding: set[int] = set()
+        # Job IDs currently awaited by wait() (jobs_to_flush), prioritized ahead of
+        # background loads when _store_coalesce is enabled.
+        self._urgent_job_ids: set[int] = set()
         # Jobs a flush wait() or a deadline gave up on, for the transfer thread to
         # retire.
         self._expire: set[int] = set()
@@ -2137,6 +2189,32 @@ class NeuronCPUOffloadingWorker(OffloadingWorker):
     def _nrta_pass(self) -> None:
         self._nrta_sweep_deadlines()
         self._nrta_expire()
+        if getattr(self, "_store_coalesce", False):
+            # Reap already-landed transfers (0 ms non-blocking) BEFORE entering
+            # CPU index_select gathers for pending loads so flush waiters and
+            # staging ranges clear immediately.
+            if self._inflight:
+                self._nrta_reap(wait_ms=0)
+            # Submit gate-open stores (coalesced) and already-prepared loads first
+            # so store DMAs overlap with CPU load-gather preparation below.
+            self._nrta_submit_ready()
+            with self._lock:
+                unprepared_loads = [
+                    job for job in self._pending if not job.prepared and not job.to_host
+                ]
+            for job in unprepared_loads:
+                # If a flush wait() became urgent mid-loop, service ready urgent
+                # stores / reap completions before blocking on more CPU load gathers.
+                with self._lock:
+                    has_urgent = bool(self._urgent_job_ids)
+                if has_urgent:
+                    if self._inflight:
+                        self._nrta_reap(wait_ms=0)
+                    self._nrta_submit_ready()
+                self._nrta_prepare(job)
+            self._nrta_submit_ready()
+            self._nrta_reap()
+            return
         with self._lock:
             unprepared = [job for job in self._pending if not job.prepared]
         for job in unprepared:
@@ -2183,11 +2261,16 @@ class NeuronCPUOffloadingWorker(OffloadingWorker):
                 direct_host: list[int] = []
                 staged_dev: list[int] = []
                 staged_host: list[int] = []
+                stage_min_blocks = (
+                    _NRTA_STORE_COALESCE_STAGE_MIN_BLOCKS
+                    if (job.to_host and getattr(self, "_store_coalesce", False))
+                    else _NRTA_STAGE_MIN_BLOCKS
+                )
                 for start, length in contiguous_runs(sorted_dev):
                     dev_part = sorted_dev[start : start + length]
                     host_part = sorted_host[start : start + length]
                     first = host_part[0]
-                    if length >= _NRTA_STAGE_MIN_BLOCKS and host_part != list(
+                    if length >= stage_min_blocks and host_part != list(
                         range(first, first + length)
                     ):
                         staged_dev += dev_part
@@ -2267,17 +2350,192 @@ class NeuronCPUOffloadingWorker(OffloadingWorker):
             job.scatters.clear()
         job.prepare_ms = (time.monotonic() - prepare_start) * 1e3
 
+    @staticmethod
+    def _merge_store_jobs(jobs: list[_NrtaJob]) -> _NrtaJob:
+        """Merge two or more disjoint gate-open store jobs into one batched ``_NrtaJob``.
+
+        Each original job is preserved in ``coalesced_jobs`` so ``_nrta_finish``
+        emits an individual ``TransferResult`` per ``job_id`` on every rank.
+        """
+        by_group: dict[int, tuple[list[int], list[int]]] = {}
+        for sub in jobs:
+            for group_index, dev_ids, host_ids in sub.groups:
+                entry = by_group.get(group_index)
+                if entry is None:
+                    by_group[group_index] = (list(dev_ids), list(host_ids))
+                else:
+                    entry[0].extend(dev_ids)
+                    entry[1].extend(host_ids)
+        merged_groups = [
+            (group_index, devs, hosts)
+            for group_index, (devs, hosts) in sorted(by_group.items())
+        ]
+        return _NrtaJob(
+            job_id=jobs[0].job_id,
+            to_host=True,
+            groups=merged_groups,
+            gate=max(sub.gate for sub in jobs),
+            gate_graph=max(sub.gate_graph for sub in jobs),
+            num_blocks=sum(sub.num_blocks for sub in jobs),
+            num_bytes=sum(sub.num_bytes for sub in jobs),
+            enqueued=min(sub.enqueued for sub in jobs),
+            coalesced_jobs=list(jobs),
+        )
+
+    def _pop_next_ready_coalesced(self) -> _NrtaJob | None:
+        """Select and pop the next ready job (or coalesced store batch) under ``_lock``.
+
+        Priority order (subject to strict block-ID disjointness with earlier
+        remaining pending jobs):
+          1. Urgent jobs awaited by ``wait()`` (stores first, then prepared loads).
+          2. Gate-open stores (coalesced into one batched offload up to currently
+             free contiguous staging bytes).
+          3. Prepared gate-open loads (FIFO).
+        """
+        pending_list = list(self._pending)
+        if not pending_list:
+            return None
+        urgent = self._urgent_job_ids
+        block_sets = [_job_block_sets(j) for j in pending_list]
+
+        # Track cumulative block sets of jobs preceding index i.
+        prefix_devs: list[set[tuple[int, int]]] = []
+        prefix_hosts: list[set[int]] = []
+        acc_d: set[tuple[int, int]] = set()
+        acc_h: set[int] = set()
+        for d, h in block_sets:
+            prefix_devs.append(set(acc_d))
+            prefix_hosts.append(set(acc_h))
+            acc_d.update(d)
+            acc_h.update(h)
+
+        # Find highest-priority eligible seed job.
+        best_idx: int | None = None
+        best_key: tuple[int, int, int] | None = None
+        for idx, job in enumerate(pending_list):
+            if not job.failed and not self._gate_open(job):
+                continue
+            if not job.to_host and not job.prepared:
+                continue
+            d_i, h_i = block_sets[idx]
+            if not d_i.isdisjoint(prefix_devs[idx]) or not h_i.isdisjoint(
+                prefix_hosts[idx]
+            ):
+                continue
+            is_urgent = 0 if job.job_id in urgent else 1
+            is_store = 0 if job.to_host else 1
+            key = (is_urgent, is_store, idx)
+            if best_key is None or key < best_key:
+                best_key = key
+                best_idx = idx
+
+        if best_idx is None:
+            return None
+
+        seed = pending_list[best_idx]
+        # Never coalesce loads, failed/empty jobs, or already-prepared jobs (which
+        # may already hold a staging slice).
+        if not seed.to_host or seed.failed or not seed.groups or seed.prepared:
+            del pending_list[best_idx]
+            self._pending = deque(pending_list)
+            return seed
+
+        # Cap batch bytes to currently FREE contiguous staging bytes so coalescing
+        # never overshoots the staging arena and forces unstaged per-block DMAs.
+        staging_pool = getattr(self, "_staging_pool", None)
+        if staging_pool is not None and staging_pool.num_bytes > 0:
+            byte_cap = staging_pool.max_free_bytes()
+        else:
+            byte_cap = 64 << 20
+
+        # Avoid coalescing jobs already >= 50% through their store deadline so a
+        # brand-new store cannot inherit an old store's imminent deadline expiry.
+        now = time.monotonic()
+        store_timeout_s = float(
+            getattr(self, "_job_timeout_s", {True: 0.0}).get(True, 0.0) or 0.0
+        )
+        half_deadline = 0.5 * store_timeout_s if store_timeout_s > 0 else 0.0
+        seed_near_deadline = half_deadline > 0 and (now - seed.enqueued) >= half_deadline
+
+        if byte_cap <= 0 or seed_near_deadline or seed.num_bytes > byte_cap:
+            del pending_list[best_idx]
+            self._pending = deque(pending_list)
+            return seed
+
+        picked_indices = {best_idx}
+        picked_jobs = [seed]
+        batch_bytes = seed.num_bytes
+        batch_devs = set(block_sets[best_idx][0])
+        batch_hosts = set(block_sets[best_idx][1])
+
+        cand_order = sorted(
+            (
+                i
+                for i in range(len(pending_list))
+                if i != best_idx
+                and pending_list[i].to_host
+                and not pending_list[i].failed
+                and not pending_list[i].prepared
+                and pending_list[i].groups
+                and self._gate_open(pending_list[i])
+                and not (
+                    half_deadline > 0
+                    and (now - pending_list[i].enqueued) >= half_deadline
+                )
+            ),
+            key=lambda i: (0 if pending_list[i].job_id in urgent else 1, i),
+        )
+        for idx in cand_order:
+            cand = pending_list[idx]
+            if batch_bytes + cand.num_bytes > byte_cap:
+                continue
+            d_i, h_i = block_sets[idx]
+            if not d_i.isdisjoint(batch_devs) or not h_i.isdisjoint(batch_hosts):
+                continue
+            # Must not conflict with any earlier job that is NOT also picked.
+            conflict = False
+            for prev in range(idx):
+                if prev in picked_indices:
+                    continue
+                if not d_i.isdisjoint(block_sets[prev][0]) or not h_i.isdisjoint(
+                    block_sets[prev][1]
+                ):
+                    conflict = True
+                    break
+            if conflict:
+                continue
+            picked_indices.add(idx)
+            picked_jobs.append(cand)
+            batch_bytes += cand.num_bytes
+            batch_devs.update(d_i)
+            batch_hosts.update(h_i)
+
+        self._pending = deque(
+            job for i, job in enumerate(pending_list) if i not in picked_indices
+        )
+        if len(picked_jobs) == 1:
+            return picked_jobs[0]
+        return self._merge_store_jobs(picked_jobs)
+
     def _nrta_submit_ready(self) -> None:
+        coalesce = bool(getattr(self, "_store_coalesce", False))
         while True:
             with self._lock:
                 if not self._pending:
                     return
-                head = self._pending[0]
-                if not head.prepared:
-                    return  # queued after this pass started; next pass
-                if not head.failed and not self._gate_open(head):
-                    return
-                job = self._pending.popleft()
+                if coalesce:
+                    job = self._pop_next_ready_coalesced()
+                    if job is None:
+                        return
+                else:
+                    head = self._pending[0]
+                    if not head.prepared:
+                        return  # queued after this pass started; next pass
+                    if not head.failed and not self._gate_open(head):
+                        return
+                    job = self._pending.popleft()
+            if not job.prepared and not job.failed:
+                self._nrta_prepare(job)
             job.submit_thread = threading.current_thread().name
             job.submit_start = time.monotonic()
             if not job.failed:
@@ -2289,9 +2547,9 @@ class NeuronCPUOffloadingWorker(OffloadingWorker):
                     job.transfer = int(self._nrta_submit_ops[job.to_host](*job.args))
                 except Exception:
                     logger.exception(
-                        "CPU offloading async %s submit failed for job %d",
+                        "CPU offloading async %s submit failed for job %s",
                         "store" if job.to_host else "load",
-                        job.job_id,
+                        _job_ids_str(job),
                     )
                     job.failed = True
             job.args = None
@@ -2306,13 +2564,66 @@ class NeuronCPUOffloadingWorker(OffloadingWorker):
                     )
                 except Exception:
                     logger.exception(
-                        "CPU offloading async status query failed for job %d",
-                        job.job_id,
+                        "CPU offloading async status query failed for job %s",
+                        _job_ids_str(job),
                     )
 
-    def _nrta_reap(self) -> None:
-        still_inflight: list[_NrtaJob] = []
-        wait_ms = _NRTA_FINISH_WAIT_MS
+    def _nrta_reap(self, wait_ms: int = _NRTA_FINISH_WAIT_MS) -> None:
+        if not self._inflight:
+            return
+        if getattr(self, "_store_coalesce", False):
+            with self._lock:
+                urgent = set(self._urgent_job_ids)
+
+            def _reap_priority(j: _NrtaJob) -> tuple[int, int]:
+                has_urgent = any(sub.job_id in urgent for sub in _job_constituents(j))
+                return (0 if has_urgent else 1, 0 if j.to_host else 1)
+
+            ordered = sorted(self._inflight, key=_reap_priority)
+            # First pass: non-blocking check on all inflight jobs (urgent/stores first)
+            # so any completed transfer retires immediately without waiting behind another.
+            remaining: list[_NrtaJob] = []
+            retired_any = False
+            for job in ordered:
+                if job.transfer is not None:
+                    try:
+                        done = bool(self._nrta_finish_op(job.transfer, 0))
+                    except Exception as error:
+                        if not self._nrta_finish_failed(job, error):
+                            continue
+                        done = True
+                    if not done:
+                        remaining.append(job)
+                        continue
+                    job.transfer = None
+                self._nrta_retire(job)
+                retired_any = True
+            # Second pass: if nothing retired and caller requested a wait, wait on the
+            # highest-priority remaining transfer (urgent flush first, then store, then load).
+            if wait_ms > 0 and remaining and not retired_any:
+                still_inflight: list[_NrtaJob] = []
+                cur_wait = wait_ms
+                for job in remaining:
+                    if job.transfer is not None:
+                        try:
+                            done = bool(self._nrta_finish_op(job.transfer, cur_wait))
+                        except Exception as error:
+                            cur_wait = 0
+                            if not self._nrta_finish_failed(job, error):
+                                continue
+                            done = True
+                        cur_wait = 0
+                        if not done:
+                            still_inflight.append(job)
+                            continue
+                        job.transfer = None
+                    self._nrta_retire(job)
+                self._inflight = still_inflight
+            else:
+                self._inflight = remaining
+            return
+
+        still_inflight = []
         for job in self._inflight:
             if job.transfer is not None:
                 try:
@@ -2353,7 +2664,9 @@ class NeuronCPUOffloadingWorker(OffloadingWorker):
             job.scatters.clear()
             self._set_fatal(job, reason)
             return False
-        logger.exception("CPU offloading async transfer failed for job %d", job.job_id)
+        logger.exception(
+            "CPU offloading async transfer failed for job %s", _job_ids_str(job)
+        )
         job.failed = True
         return True
 
@@ -2369,7 +2682,8 @@ class NeuronCPUOffloadingWorker(OffloadingWorker):
                     host.index_copy_(0, host_index, rows)
             except Exception:
                 logger.exception(
-                    "CPU offloading async store scatter failed for job %d", job.job_id
+                    "CPU offloading async store scatter failed for job %s",
+                    _job_ids_str(job),
                 )
                 job.failed = True
         if job.staging is not None:
@@ -2399,12 +2713,13 @@ class NeuronCPUOffloadingWorker(OffloadingWorker):
                 if now - job.enqueued >= self._job_timeout_s[job.to_host]:
                     job.expired = True
                     overdue.append(job)
-                    self._expire.add(job.job_id)
+                    for sub in _job_constituents(job):
+                        self._expire.add(sub.job_id)
         for job in overdue:
             logger.error(
-                "CPU offloading async %s job %d not finished %.0f s after it was queued; given up",
+                "CPU offloading async %s job %s not finished %.0f s after it was queued; given up",
                 "store" if job.to_host else "load",
-                job.job_id,
+                _job_ids_str(job),
                 self._job_timeout_s[job.to_host],
             )
 
@@ -2426,10 +2741,10 @@ class NeuronCPUOffloadingWorker(OffloadingWorker):
                 self._pending.remove(job)
         for job in unsubmitted:
             logger.error(
-                "CPU offloading async %s job %d given up before its submit "
+                "CPU offloading async %s job %s given up before its submit "
                 "(readback gate %d/%d, graphs %d/%d); reported failed",
                 "store" if job.to_host else "load",
-                job.job_id,
+                _job_ids_str(job),
                 job.gate,
                 self._gate.done_prefix,
                 job.gate_graph,
@@ -2441,7 +2756,10 @@ class NeuronCPUOffloadingWorker(OffloadingWorker):
             self._nrta_retire(job)
         still_inflight: list[_NrtaJob] = []
         for job in self._inflight:
-            if job.job_id not in expire or job.transfer is None:
+            if (
+                not any(sub.job_id in expire for sub in _job_constituents(job))
+                or job.transfer is None
+            ):
                 still_inflight.append(job)
                 continue
             try:
@@ -2472,12 +2790,13 @@ class NeuronCPUOffloadingWorker(OffloadingWorker):
 
     def _nrta_finish(self, job: _NrtaJob) -> None:
         reaped = time.monotonic()
+        constituents = _job_constituents(job)
         logger.debug(
-            "offload %s job=%d blocks=%d dma_ops=%d %.2f MiB staged=%d B "
+            "offload %s job=%s blocks=%d dma_ops=%d %.2f MiB staged=%d B "
             "gate_wait=%.2f ms submit=%.2f ms thread=%s submit->reap=%.2f ms "
             "prepare=%.2f ms ok=%s",
             "store" if job.to_host else "load",
-            job.job_id,
+            _job_ids_str(job),
             job.num_blocks,
             job.dma_ops,
             job.num_bytes / (1 << 20),
@@ -2489,37 +2808,64 @@ class NeuronCPUOffloadingWorker(OffloadingWorker):
             job.prepare_ms,
             not job.failed,
         )
-        result = TransferResult(
-            job_id=job.job_id,
-            success=not job.failed,
-            transfer_size=job.num_bytes,
-            transfer_time=reaped - job.submit_start,
-        )
+        transfer_time = reaped - job.submit_start
         if not job.failed:
             self.stats.note(
-                job.to_host, job.num_blocks, job.dma_ops, job.num_bytes, reaped - job.submit_start,
+                job.to_host,
+                job.num_blocks,
+                job.dma_ops,
+                job.num_bytes,
+                transfer_time,
                 job.submit_start - job.enqueued,
             )
             self.stats.maybe_log(self._verify_device)
             self.xfer_stats.add(
                 job.to_host,
                 job.num_blocks,
-                1,  # one submit call per job
+                1,  # one submit call per (possibly coalesced) transfer
                 job.num_bytes,
-                reaped - job.submit_start,
+                transfer_time,
                 job.dma_ops,
             )
-        if self.verify_host_hash and result.success:
+        # Pro-rate transfer_time across coalesced constituents so aggregate store
+        # bandwidth metrics sum to 1x (not Nx) the batch duration.
+        n_subs = len(constituents)
+        total_bytes = job.num_bytes
+        results = [
+            (
+                sub,
+                TransferResult(
+                    job_id=sub.job_id,
+                    success=not job.failed,
+                    transfer_size=sub.num_bytes,
+                    transfer_time=(
+                        transfer_time
+                        if n_subs == 1
+                        else (
+                            transfer_time * (sub.num_bytes / total_bytes)
+                            if total_bytes > 0
+                            else transfer_time / n_subs
+                        )
+                    ),
+                ),
+            )
+            for sub in constituents
+        ]
+        if self.verify_host_hash and not job.failed:
             # A store's staged rows are scattered (_nrta_retire) before this.
-            self._host_hash_job(job.job_id, job.to_host, job.groups)
+            for sub, _ in results:
+                self._host_hash_job(sub.job_id, sub.to_host, sub.groups)
         with self._lock:
-            if job.quarantined:
-                self._quarantined.add(job.job_id)
-            if self.verify and result.success:
-                self._landed.append((job.job_id, job.to_host, job.groups, result))
-            else:
-                self._finished.append(result)
-            self._outstanding.discard(job.job_id)
+            for sub, result in results:
+                if job.quarantined:
+                    self._quarantined.add(sub.job_id)
+                if self.verify and result.success:
+                    self._landed.append((sub.job_id, sub.to_host, sub.groups, result))
+                else:
+                    self._finished.append(result)
+                self._outstanding.discard(sub.job_id)
+                if hasattr(self, "_urgent_job_ids"):
+                    self._urgent_job_ids.discard(sub.job_id)
 
     def _pool_ids(self, spec: GPULoadStoreSpec) -> GPULoadStoreSpec:
         """The job's device blocks in each pool's own numbering.
@@ -2589,72 +2935,81 @@ class NeuronCPUOffloadingWorker(OffloadingWorker):
             # Transfers complete inside submit_*; nothing is ever outstanding.
             return
         self._raise_if_fatal()
+        coalesce = bool(getattr(self, "_store_coalesce", False))
+        if coalesce and job_ids:
+            with self._lock:
+                self._urgent_job_ids.update(job_ids)
         self._nrta_kick()
         now = time.monotonic()
         warn_at = now + _STALL_WARNING_S
         give_up_at = now + self._flush_timeout_s
         given_up_at: float | None = None
         last_count = None
-        while True:
-            with self._lock:
-                waiting = self._outstanding.intersection(job_ids)
-                num_pending = len(self._pending)
-            if not waiting:
-                if self.verify:
-                    # The caller reuses the flushed blocks next.
-                    self.verify_landed()
-                return
-            self._raise_if_fatal()
-            if not self._thread.is_alive():
-                raise RuntimeError(
-                    f"CPU offloading async jobs {sorted(waiting)} cannot finish: the "
-                    "transfer thread is not running"
-                )
-            now = time.monotonic()
-            if last_count is not None and len(waiting) < last_count:
-                warn_at = now + _STALL_WARNING_S
-                give_up_at = now + self._flush_timeout_s
-            if given_up_at is None and now >= give_up_at:
-                logger.error(
-                    "CPU offloading async flush: no job finished for %.0f s, giving up on "
-                    "jobs %s (pending=%d inflight=%d readback done=%d created=%d "
-                    "graphs done=%d submitted=%d)",
-                    self._flush_timeout_s,
-                    sorted(waiting),
-                    num_pending,
-                    len(self._inflight),
-                    self._gate.done_prefix,
-                    self._gate.current(),
-                    self._gate.done_graph,
-                    self._gate.graphs(),
-                )
+        try:
+            while True:
                 with self._lock:
-                    self._expire |= waiting
-                self._nrta_kick()
-                given_up_at = now
-            elif given_up_at is not None and now >= given_up_at + _NRTA_EXPIRE_GRACE_S:
-                raise RuntimeError(
-                    f"CPU offloading async flush: jobs {sorted(waiting)} were given up "
-                    f"{_NRTA_EXPIRE_GRACE_S:.0f} s ago and have still not finished"
-                )
-            elif now >= warn_at:
-                logger.warning(
-                    "CPU offloading async wait stalled for %.0f s: jobs %s, pending=%d "
-                    "inflight=%d readback done=%d created=%d graphs done=%d "
-                    "submitted=%d transfer thread alive=%s",
-                    _STALL_WARNING_S,
-                    sorted(waiting),
-                    num_pending,
-                    len(self._inflight),
-                    self._gate.done_prefix,
-                    self._gate.current(),
-                    self._gate.done_graph,
-                    self._gate.graphs(),
-                    self._thread.is_alive(),
-                )
-                warn_at = now + _STALL_WARNING_S
-            last_count = len(waiting)
-            time.sleep(_NRTA_POLL_S)
+                    waiting = self._outstanding.intersection(job_ids)
+                    num_pending = len(self._pending)
+                if not waiting:
+                    if self.verify:
+                        # The caller reuses the flushed blocks next.
+                        self.verify_landed()
+                    return
+                self._raise_if_fatal()
+                if not self._thread.is_alive():
+                    raise RuntimeError(
+                        f"CPU offloading async jobs {sorted(waiting)} cannot finish: the "
+                        "transfer thread is not running"
+                    )
+                now = time.monotonic()
+                if last_count is not None and len(waiting) < last_count:
+                    warn_at = now + _STALL_WARNING_S
+                    give_up_at = now + self._flush_timeout_s
+                if given_up_at is None and now >= give_up_at:
+                    logger.error(
+                        "CPU offloading async flush: no job finished for %.0f s, giving up on "
+                        "jobs %s (pending=%d inflight=%d readback done=%d created=%d "
+                        "graphs done=%d submitted=%d)",
+                        self._flush_timeout_s,
+                        sorted(waiting),
+                        num_pending,
+                        len(self._inflight),
+                        self._gate.done_prefix,
+                        self._gate.current(),
+                        self._gate.done_graph,
+                        self._gate.graphs(),
+                    )
+                    with self._lock:
+                        self._expire |= waiting
+                    self._nrta_kick()
+                    given_up_at = now
+                elif given_up_at is not None and now >= given_up_at + _NRTA_EXPIRE_GRACE_S:
+                    raise RuntimeError(
+                        f"CPU offloading async flush: jobs {sorted(waiting)} were given up "
+                        f"{_NRTA_EXPIRE_GRACE_S:.0f} s ago and have still not finished"
+                    )
+                elif now >= warn_at:
+                    logger.warning(
+                        "CPU offloading async wait stalled for %.0f s: jobs %s, pending=%d "
+                        "inflight=%d readback done=%d created=%d graphs done=%d "
+                        "submitted=%d transfer thread alive=%s",
+                        _STALL_WARNING_S,
+                        sorted(waiting),
+                        num_pending,
+                        len(self._inflight),
+                        self._gate.done_prefix,
+                        self._gate.current(),
+                        self._gate.done_graph,
+                        self._gate.graphs(),
+                        self._thread.is_alive(),
+                    )
+                    warn_at = now + _STALL_WARNING_S
+                last_count = len(waiting)
+                time.sleep(_NRTA_POLL_S)
+        finally:
+            if coalesce and job_ids:
+                with self._lock:
+                    self._urgent_job_ids.difference_update(job_ids)
 
     def shutdown(self) -> None:
         self.stats.maybe_log(self._verify_device, force=True, final=True)

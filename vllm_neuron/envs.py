@@ -120,6 +120,10 @@ if TYPE_CHECKING:
     # the load allocates no placeholder copies of them. Default 0: the placeholders, aliased later.
     # See vllm_neuron/vllm/spec_decode/dflash.py.
     VLLM_NEURON_DRAFT_ALIAS_BEFORE_LOAD: bool = False
+    # Opt-in async CPU offloading store coalescing & flush-priority reap (default 0).
+    VLLM_NEURON_OFFLOAD_STORE_COALESCE: bool = False
+    # Opt-in skip MADV_NOHUGEPAGE on host KV offload buffers (default 0).
+    VLLM_NEURON_OFFLOAD_HUGEPAGES: bool = False
     # Number of spawn worker processes for the EPD Router's HF preprocessing pool.
     VLLM_NEURON_EPD_PREPROC_WORKERS: int = 8
     VLLM_NEURON_EPD_PREPROC_WORKER_THREADS: int = 4
@@ -674,6 +678,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "VLLM_NEURON_DRAFT_ALIAS_BEFORE_LOAD", "0"
     ).strip()
     not in ("0", "false", "False", ""),
+    # Opt-in async offload store coalescing & flush-priority reap; strict bool parse (default False).
+    "VLLM_NEURON_OFFLOAD_STORE_COALESCE": lambda: bool(
+        _optional_perf_flag_int("VLLM_NEURON_OFFLOAD_STORE_COALESCE")
+    ),
+    # Opt-in skip MADV_NOHUGEPAGE on host KV buffers; strict bool parse (default False).
+    "VLLM_NEURON_OFFLOAD_HUGEPAGES": lambda: bool(
+        _optional_perf_flag_int("VLLM_NEURON_OFFLOAD_HUGEPAGES")
+    ),
     # tp_barrier timeout in seconds (raise for long serial warmups)
     "VLLM_NEURON_BARRIER_TIMEOUT": lambda: (
         maybe_convert_int(os.getenv("VLLM_NEURON_BARRIER_TIMEOUT")) or 3600
