@@ -187,6 +187,10 @@ def _kv_cache_sizing(vllm_config: "VllmConfig") -> dict[str, Any]:
         # The split pool gives the sliding layers a block count of their own. The
         # keys are added only when it is on, so every key of a run without it stays.
         sizing["kv_split_sliding_blocks"] = envs.VLLM_NEURON_KV_SPLIT_SLIDING_BLOCKS
+    if envs.VLLM_NEURON_DRAFT_ALIAS_BEFORE_LOAD:
+        # Deduplicated draft/target embed_tokens + lm_head reclaim HBM before KV sizing,
+        # changing static KV dim-0; keyed only when enabled so default fingerprints stay intact.
+        sizing["draft_alias_before_load"] = True
     return sizing
 
 

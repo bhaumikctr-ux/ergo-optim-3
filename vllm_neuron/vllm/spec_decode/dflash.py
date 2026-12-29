@@ -585,6 +585,12 @@ class DFlashProposer:
                 "CPU compilation is enabled. Skipping full DFlash weight loading."
             )
             self.model = self.model.to("meta")
+            if envs.VLLM_NEURON_DRAFT_ALIAS_BEFORE_LOAD and target_model is not None:
+                # Mirror the live aliasing on meta tensors so CPU-compile KV budget
+                # accounting deduplicates the same shared embed_tokens / lm_head storages
+                # as live Trn2 execution and sizes identical KV block counts.
+                self.model.alias_target_head(target_model)
+                self._target_weights_aliased = True
 
         self._weight_load_intervals = [(load_start, time.perf_counter())]
         debug_mode = envs.VLLM_NEURON_DEBUG_MODE
