@@ -438,13 +438,9 @@ def build_fingerprint_inputs(
             switches[name] = "1"
     if os.environ.get("VLLM_NEURON_DSPARK_WINDOW", "").strip() and getattr(spec, "method", None) == "dspark":
         switches["VLLM_NEURON_DSPARK_WINDOW"] = os.environ["VLLM_NEURON_DSPARK_WINDOW"].strip()
-    if (
-        int(os.environ.get("VLLM_NEURON_DSPARK_RING_EXTRA_SLOTS", "0") or 0) > 0
-        and getattr(spec, "method", None) == "dspark"
-    ):
-        switches["VLLM_NEURON_DSPARK_RING_EXTRA_SLOTS"] = os.environ[
-            "VLLM_NEURON_DSPARK_RING_EXTRA_SLOTS"
-        ].strip()
+    ring_extra = envs.optional_perf_int("VLLM_NEURON_DSPARK_RING_EXTRA_SLOTS")
+    if ring_extra > 0 and getattr(spec, "method", None) == "dspark":
+        switches["VLLM_NEURON_DSPARK_RING_EXTRA_SLOTS"] = str(ring_extra)
     if switches:  # absent when unset, so the default fingerprint does not change
         inputs["model_switches"] = switches
     return inputs

@@ -4824,7 +4824,6 @@ class NeuronModelRunner(
                 max_num_scheduled_tokens_padded <= 1
                 and not packed_step
                 and not padding_map
-                and self._is_decode()
             ),
         )
 
@@ -9322,15 +9321,21 @@ class NeuronModelRunner(
             self._batch_composition_changed
             and getattr(self, "_transition_bonus_tensor", None) is not None
         ):
-            bonus_tensor = self._transition_bonus_tensor
-            # Pad to match input_ids shape (bonus_tensor is [num_reqs_real],
-            # input_ids is [padded_num_reqs]).
-            if bonus_tensor.shape[0] < input_ids.shape[0]:
-                pad_size = input_ids.shape[0] - bonus_tensor.shape[0]
-                pad = torch.zeros(
-                    pad_size, dtype=bonus_tensor.dtype, device=bonus_tensor.device
-                )
-                bonus_tensor = torch.cat([bonus_tensor, pad])
+            bonus_tensor = _reinterpret_uint32_as_int32(
+                self._transition_bonus_tensor, input_ids.dtype
+            )
+            # Match input_ids shape and dtype on CPU (avoiding eager PrivateUse1
+            # torch.cat when bonus_tensor is [bs] and input_ids is [graph_rows]).
+            if (
+                bonus_tensor.shape[0] != input_ids.shape[0]
+                or bonus_tensor.dtype != input_ids.dtype
+            ):
+                bonus_cpu = bonus_tensor.cpu()
+                padded = torch.zeros(input_ids.shape[0], dtype=input_ids.dtype)
+                n_copy = min(bonus_cpu.shape[0], padded.shape[0])
+                if n_copy > 0:
+                    padded[:n_copy] = bonus_cpu[:n_copy].to(dtype=input_ids.dtype)
+                bonus_tensor = padded.to(device=bonus_tensor.device)
             self._sync_fallback_steps += 1
             return bonus_tensor
 
@@ -9793,6 +9798,11 @@ class NeuronModelRunner(
         if not (
             isinstance(full_draft_tokens, torch.Tensor) and full_draft_tokens.ndim == 2
         ):
+            # Invalidate any prior cached transition drafts for requests that just
+            # advanced without producing a new draft tensor (e.g. skip_propose), so
+            # a later batch-composition change cannot replay stale step T-2 tokens.
+            self._consume_async_spec_transition_cache(req_ids_output_copy)
+            self._prune_async_spec_transition_cache(req_ids_output_copy)
             return
 
         full_draft_tokens = _reinterpret_uint32_as_int32(full_draft_tokens, torch.int32)
@@ -9941,55 +9951,105 @@ class NeuronModelRunner(
 
         num_reqs = self.input_batch.num_reqs
         req_ids = list(self.input_batch.req_ids)[:num_reqs]
-        num_draft_tokens = spec_decode_metadata.num_draft_tokens[:num_reqs]
-        pieces = self._get_cached_transition_draft_pieces(req_ids, num_draft_tokens)
-        if pieces is None:
+        num_draft_tokens = list(spec_decode_metadata.num_draft_tokens[:num_reqs])
+        # Pure 0-draft decode steps routed onto a rows graph (VLLM_NEURON_DSPARK_ROWS_SKIP_NO_SPEC=1)
+        # carry no draft tokens to replay; input_ids already holds the authoritative tokens from
+        # _maybe_swap_async_input_ids / _apply_async_fallback_token_fixup.
+        if not any(num_draft_tokens):
+            return input_ids
+
+        # Mixed-draft batches (some n_draft > 0, some n_draft == 0): only requests
+        # with n_draft > 0 were validated by _drop_transition_spec_decode_if_cache_incomplete
+        # and require cached draft rows.
+        drafted_req_ids = [
+            rid for rid, nd in zip(req_ids, num_draft_tokens) if nd > 0
+        ]
+        drafted_counts = [nd for nd in num_draft_tokens if nd > 0]
+        missing = self._missing_async_spec_transition_cache_req_ids(
+            drafted_req_ids, drafted_counts
+        )
+        if missing:
             # _drop_transition_spec_decode_if_cache_incomplete should already
             # have stripped spec decode before spec metadata was built. If we
             # got here, something upstream broke that invariant — fail loudly
             # rather than silently verifying placeholder drafts.
             raise RuntimeError(
                 "Missing async spec transition drafts after spec metadata "
-                f"was built for req_ids={req_ids}"
+                f"was built for req_ids={missing}"
             )
 
-        full_flat, drafts_flat = pieces
-        if full_flat.numel() > input_ids.numel():
+        total_live_rows = sum(1 + nd for nd in num_draft_tokens)
+        total_drafts = sum(num_draft_tokens)
+        if total_live_rows > input_ids.numel():
             raise RuntimeError(
                 "Cached async spec transition input_ids exceed placeholder "
-                f"size: cached={full_flat.numel()} placeholder={input_ids.numel()}"
+                f"size: cached={total_live_rows} placeholder={input_ids.numel()}"
             )
-        if drafts_flat.numel() > spec_decode_metadata.draft_token_ids.numel():
+        if total_drafts > spec_decode_metadata.draft_token_ids.numel():
             raise RuntimeError(
                 "Cached async spec transition draft metadata exceeds "
                 "placeholder size: cached="
-                f"{drafts_flat.numel()} placeholder="
+                f"{total_drafts} placeholder="
                 f"{spec_decode_metadata.draft_token_ids.numel()}"
             )
 
+        # Build fallback map of materialized previous-step tokens for any continuing
+        # n_draft == 0 decode row in a mixed batch that wasn't in the draft cache
+        # (since _apply_async_fallback_token_fixup skips batches with any padded>1 row).
+        prev_token_by_req: dict[str, int] = {}
+        if any(nd == 0 for nd in num_draft_tokens):
+            prev_async = self.async_execution_buffer.get("async_output")
+            prev_mro = getattr(prev_async, "model_runner_output", None)
+            prev_sampled = getattr(prev_mro, "sampled_token_ids", None)
+            prev_req_ids = getattr(prev_mro, "req_ids", None) or []
+            if isinstance(prev_sampled, list):
+                for idx_p, rid_p in enumerate(prev_req_ids):
+                    if idx_p < len(prev_sampled) and prev_sampled[idx_p]:
+                        prev_token_by_req[rid_p] = prev_sampled[idx_p][-1]
+
         # Keep padded placeholder slots in input_ids and write the real
         # transition draft rows over the live ones on CPU, then transfer once
-        # to full_flat's device to avoid eager PrivateUse1 slice-assignment.
-        target_device = full_flat.device
+        # to target_device to avoid eager PrivateUse1 slice-assignment.
+        target_device = getattr(self, "device", None) or input_ids.device
         filled_input_ids = input_ids.cpu().clone()
-        filled_input_ids[: full_flat.numel()] = full_flat.cpu().to(
-            dtype=filled_input_ids.dtype
-        )
-        filled_input_ids = filled_input_ids.to(device=target_device)
         filled_draft_token_ids = spec_decode_metadata.draft_token_ids.cpu().clone()
-        filled_draft_token_ids[: drafts_flat.numel()] = drafts_flat.cpu().to(
-            dtype=filled_draft_token_ids.dtype
-        )
+        row_offset = 0
+        draft_offset = 0
+        consumed_req_ids: list[str] = []
+        for req_i, (req_id, n_draft) in enumerate(zip(req_ids, num_draft_tokens)):
+            full_row = self._async_spec_transition_full_draft_cache.get(req_id)
+            if n_draft > 0:
+                assert full_row is not None
+                row_cpu = full_row[: 1 + n_draft].cpu()
+                filled_input_ids[row_offset : row_offset + 1 + n_draft] = row_cpu.to(
+                    dtype=filled_input_ids.dtype
+                )
+                filled_draft_token_ids[draft_offset : draft_offset + n_draft] = (
+                    row_cpu[1 : 1 + n_draft].to(dtype=filled_draft_token_ids.dtype)
+                )
+                consumed_req_ids.append(req_id)
+            else:
+                if full_row is not None and full_row.numel() >= 1:
+                    filled_input_ids[row_offset] = full_row[0].cpu().to(
+                        dtype=filled_input_ids.dtype
+                    )
+                    consumed_req_ids.append(req_id)
+                elif self._is_decode_row(req_i) and req_id in prev_token_by_req:
+                    filled_input_ids[row_offset] = prev_token_by_req[req_id]
+            row_offset += 1 + n_draft
+            draft_offset += n_draft
+
+        filled_input_ids = filled_input_ids.to(device=target_device)
         spec_decode_metadata.draft_token_ids = filled_draft_token_ids.to(
             device=target_device
         )
-        self._consume_async_spec_transition_cache(req_ids)
+        self._consume_async_spec_transition_cache(consumed_req_ids)
         logger.debug(
             "Filled async spec batch-change inputs from transition cache: "
             "req_ids=%s input_tokens=%d draft_tokens=%d",
             req_ids,
-            full_flat.numel(),
-            drafts_flat.numel(),
+            total_live_rows,
+            total_drafts,
         )
         return filled_input_ids
 

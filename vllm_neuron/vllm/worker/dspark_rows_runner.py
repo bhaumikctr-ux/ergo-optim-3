@@ -120,7 +120,9 @@ class DSparkRowsRunnerMixin:
         n_live = len(drafts)
         pad_slots = padded_num_reqs - n_live
         pad_rows = (1 if pad_slots > 0 else 0) if share_pad else pad_slots
-        graph = dspark_rows.graph_rows_for(n_live + int(drafts.sum()) + pad_rows, graphs)
+        graph = dspark_rows.graph_rows_for(
+            max(n_live + int(drafts.sum()) + pad_rows, padded_num_reqs), graphs
+        )
         if graph is None:
             raise RuntimeError(
                 f"A verify step of {padded_num_reqs} request slots and {int(drafts.sum())} drafts needs more rows "

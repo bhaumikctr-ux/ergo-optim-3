@@ -348,6 +348,31 @@ def _requested_sliding_blocks() -> int:
     return requested_sliding_blocks()
 
 
+def _optional_perf_flag_int(name: str) -> int:
+    """Parse an opt-in 0/1 boolean or nonzero-integer flag safely (matches inductor_cache._env_truthy)."""
+    raw = (os.getenv(name) or "").strip().lower()
+    if not raw or raw in ("0", "false", "off", "no"):
+        return 0
+    if raw in ("1", "true", "on", "yes"):
+        return 1
+    try:
+        return 1 if int(raw) != 0 else 0
+    except ValueError:
+        logger.warning("%s=%r is not a recognised flag value, so 0 is kept.", name, raw)
+        return 0
+
+
+def _optional_perf_float_default(name: str, default: float) -> float:
+    raw = (os.getenv(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        logger.warning("%s=%r is not a number, so %s is kept.", name, raw, default)
+        return default
+
+
 def optional_perf_int(name: str) -> int:
     """Read an opt-in performance knob, and return 0 for anything unusable.
 
@@ -485,44 +510,44 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.getenv("VLLM_NEURON_LORA_LOCAL_CACHE_MAX_GB", "16")
     ),
     "VLLM_NEURON_DSPARK_WINDOW": lambda: (
-        int(os.environ["VLLM_NEURON_DSPARK_WINDOW"])
-        if os.getenv("VLLM_NEURON_DSPARK_WINDOW", "") != ""
+        int(os.environ["VLLM_NEURON_DSPARK_WINDOW"].strip())
+        if os.getenv("VLLM_NEURON_DSPARK_WINDOW", "").strip() != ""
         else None
     ),
-    "VLLM_NEURON_DSPARK_RING_KERNEL": lambda: int(
-        os.getenv("VLLM_NEURON_DSPARK_RING_KERNEL", "0")
+    "VLLM_NEURON_DSPARK_RING_KERNEL": lambda: _optional_perf_flag_int(
+        "VLLM_NEURON_DSPARK_RING_KERNEL"
     ),
-    "VLLM_NEURON_DSPARK_RING_LNC2": lambda: int(
-        os.getenv("VLLM_NEURON_DSPARK_RING_LNC2", "0")
+    "VLLM_NEURON_DSPARK_RING_LNC2": lambda: _optional_perf_flag_int(
+        "VLLM_NEURON_DSPARK_RING_LNC2"
     ),
-    "VLLM_NEURON_DSPARK_RING_PREFIX_CACHE": lambda: int(
-        os.getenv("VLLM_NEURON_DSPARK_RING_PREFIX_CACHE", "0")
+    "VLLM_NEURON_DSPARK_RING_PREFIX_CACHE": lambda: _optional_perf_flag_int(
+        "VLLM_NEURON_DSPARK_RING_PREFIX_CACHE"
     ),
-    "VLLM_NEURON_DSPARK_RING_EXTRA_SLOTS": lambda: int(
-        os.getenv("VLLM_NEURON_DSPARK_RING_EXTRA_SLOTS", "0")
+    "VLLM_NEURON_DSPARK_RING_EXTRA_SLOTS": lambda: optional_perf_int(
+        "VLLM_NEURON_DSPARK_RING_EXTRA_SLOTS"
     ),
-    "VLLM_NEURON_DSPARK_RING_HOST_SLOTS": lambda: int(
-        os.getenv("VLLM_NEURON_DSPARK_RING_HOST_SLOTS", "0")
+    "VLLM_NEURON_DSPARK_RING_HOST_SLOTS": lambda: optional_perf_int(
+        "VLLM_NEURON_DSPARK_RING_HOST_SLOTS"
     ),
-    "VLLM_NEURON_DSPARK_GROUP_RING": lambda: int(
-        os.getenv("VLLM_NEURON_DSPARK_GROUP_RING", "0")
+    "VLLM_NEURON_DSPARK_GROUP_RING": lambda: _optional_perf_flag_int(
+        "VLLM_NEURON_DSPARK_GROUP_RING"
     ),
-    "VLLM_NEURON_DSPARK_VERIFY_BUCKETS": lambda: int(
-        os.getenv("VLLM_NEURON_DSPARK_VERIFY_BUCKETS", "0")
+    "VLLM_NEURON_DSPARK_VERIFY_BUCKETS": lambda: _optional_perf_flag_int(
+        "VLLM_NEURON_DSPARK_VERIFY_BUCKETS"
     ),
     "VLLM_NEURON_DSPARK_K_TABLE": lambda: os.getenv("VLLM_NEURON_DSPARK_K_TABLE", "").strip(),
     "VLLM_NEURON_DSPARK_ROWS": lambda: os.getenv("VLLM_NEURON_DSPARK_ROWS", "").strip(),
-    "VLLM_NEURON_DSPARK_ROWS_SHARE_PAD": lambda: int(
-        os.getenv("VLLM_NEURON_DSPARK_ROWS_SHARE_PAD", "0")
+    "VLLM_NEURON_DSPARK_ROWS_SHARE_PAD": lambda: _optional_perf_flag_int(
+        "VLLM_NEURON_DSPARK_ROWS_SHARE_PAD"
     ),
-    "VLLM_NEURON_DSPARK_ROWS_SKIP_NO_SPEC": lambda: int(
-        os.getenv("VLLM_NEURON_DSPARK_ROWS_SKIP_NO_SPEC", "0")
+    "VLLM_NEURON_DSPARK_ROWS_SKIP_NO_SPEC": lambda: _optional_perf_flag_int(
+        "VLLM_NEURON_DSPARK_ROWS_SKIP_NO_SPEC"
     ),
-    "VLLM_NEURON_DSPARK_CONFIDENCE_ADAPTIVE": lambda: int(
-        os.getenv("VLLM_NEURON_DSPARK_CONFIDENCE_ADAPTIVE", "0")
+    "VLLM_NEURON_DSPARK_CONFIDENCE_ADAPTIVE": lambda: _optional_perf_flag_int(
+        "VLLM_NEURON_DSPARK_CONFIDENCE_ADAPTIVE"
     ),
-    "VLLM_NEURON_DSPARK_CONF_MIN_PROB": lambda: float(
-        os.getenv("VLLM_NEURON_DSPARK_CONF_MIN_PROB", "0.15")
+    "VLLM_NEURON_DSPARK_CONF_MIN_PROB": lambda: _optional_perf_float_default(
+        "VLLM_NEURON_DSPARK_CONF_MIN_PROB", 0.15
     ),
     "VLLM_NEURON_SPEC_MAX_CONTEXT": lambda: int(
         os.getenv("VLLM_NEURON_SPEC_MAX_CONTEXT", "0")

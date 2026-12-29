@@ -4234,27 +4234,39 @@ class NeuronScheduler(Scheduler):
                 - len(running_holdback)
                 - (aside is not None),
             )
-            widened_active = min(
-                max_active_room,
-                max_num_running_reqs_override + len(self.kv_holding_waiting),
-            )
+            promo_slots = min(max_num_running_reqs_override, max_active_room)
+            # Promoting an already-KV-holding waiter moves its seat from
+            # kv_holding_waiting -> running (+0 net active seats), whereas the
+            # base scheduler checks len(running) + len(kv_holding_waiting) <
+            # max_num_active_reqs BEFORE moving it. When at full capacity
+            # (e.g. 23 running + 1 kv_holding = 24, or 22 + 2 = 24), temporarily
+            # hide self.waiting so ONLY existing kv_holding_waiting seats can
+            # promote and brand-new waiters can never over-admit past
+            # original_max_num_active_reqs.
+            widened_active = promo_slots + len(self.kv_holding_waiting)
             prev_active = min(
                 original_max_num_active_reqs, max_num_running_reqs_override
             )
-            if widened_active > prev_active:
-                self.max_num_running_reqs = max_num_running_reqs_override
+            if promo_slots > 0 and widened_active > prev_active:
+                self.max_num_running_reqs = promo_slots
                 self.max_num_active_reqs = widened_active
                 self._failed_kv_allocation = None
                 self._pack_cut_stride = (
                     self._dcp_stride if self._pack > 1 and prefill_only_step else 0
                 )
                 hidden_from_pass = self._hide_from_pass() if self._pass_only else None
+                hide_waiting = widened_active > max_active_room and bool(self.waiting)
+                saved_waiting = list(self.waiting) if hide_waiting else None
+                if hide_waiting:
+                    self.waiting.clear()
                 try:
                     with self._prefill_chunk_budget(
                         prefill_only_step, chunk_cap=chunk_cap
                     ):
                         scheduler_output = self._call_base_schedule(throttle_prefills)
                 finally:
+                    if saved_waiting is not None:
+                        self.waiting.extend(saved_waiting)
                     if hidden_from_pass is not None:
                         self._restore_after_pass(hidden_from_pass)
                     self._pack_cut_stride = 0

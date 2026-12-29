@@ -476,7 +476,10 @@ class DSparkProposer(DFlashProposer):
         if not self._prefix_cache_on:
             slot = self._free_slots.pop(0)
             # Clear the previous owner's rows: a prefix-cache hit leaves the new
-            # request's first positions unwritten.
+            # request's first positions unwritten. Drain any pending async execution
+            # first so free_slot's host readback/copy never races with an in-flight
+            # draft NEFF or libtorchneuron's async output waiter.
+            self._drain_async()
             with step_timing.span("ring_clear"):
                 base.model.free_slot(slot)
             self._slot_of[req_id] = slot
@@ -558,6 +561,7 @@ class DSparkProposer(DFlashProposer):
         self._clear_idle_slot_index(slot)
         if evicted_hashes and self._host_ring_capacity > 0:
             self._store_slot_to_host(slot, evicted_hashes, evicted_cov)
+        self._drain_async()
         with step_timing.span("ring_clear"):
             base.model.free_slot(slot)
         self._slot_of[req_id] = slot

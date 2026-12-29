@@ -205,11 +205,13 @@ def plan_step(
     caps = [min(k, max(0, int(a))) for a in avail]
     if sum(caps) == 0:
         return None
-    want = n + sum(caps) + pad_rows
+    want = max(n + sum(caps) + pad_rows, padded)
     graph = graph_rows_for(want, graphs)
     if graph is not None:
         return RowPlan(graph, padded, tuple(caps))
     graph = graphs[-1]
+    if graph < padded:
+        return None
     free = graph - pad_rows - n
     if free < 1:
         return None
@@ -342,7 +344,7 @@ def plan_step_confidence(
         return None
 
     pad_rows = (1 if n < padded else 0) if share_pad_row else (padded - n)
-    feasible_graphs = [g for g in graphs if (g - pad_rows - n) >= 1]
+    feasible_graphs = [g for g in graphs if g >= padded and (g - pad_rows - n) >= 1]
     if not feasible_graphs:
         return None
 
@@ -422,7 +424,7 @@ def reachable_graphs(
     for n in range(1, max_num_seqs + 1):
         padded = padded_requests(n, buckets)
         pad_rows = (1 if n < padded else 0) if share_pad_row else (padded - n)
-        lo = n + 1 + pad_rows
+        lo = max(n + 1 + pad_rows, padded)
         hi = min(n * (k + 1) + pad_rows, top)
         if lo > hi:
             continue
