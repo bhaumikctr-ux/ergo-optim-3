@@ -2114,7 +2114,7 @@ class NeuronCPUOffloadingWorker(OffloadingWorker):
     def _set_fatal(self, job: _NrtaJob, reason: str) -> None:
         message = (
             f"CPU offloading async {'store' if job.to_host else 'load'} job "
-            f"{job.job_id}: {reason}. "
+            f"{_job_ids_str(job)}: {reason}. "
             "Its blocks may still be written, so the job is neither done nor failed "
             "and the worker stops"
         )
@@ -2199,18 +2199,29 @@ class NeuronCPUOffloadingWorker(OffloadingWorker):
             # so store DMAs overlap with CPU load-gather preparation below.
             self._nrta_submit_ready()
             with self._lock:
-                unprepared_loads = [
-                    job for job in self._pending if not job.prepared and not job.to_host
-                ]
+                urgent_now = set(self._urgent_job_ids)
+                unprepared_loads = sorted(
+                    (
+                        job
+                        for job in self._pending
+                        if not job.prepared and not job.to_host
+                    ),
+                    key=lambda j: 0 if j.job_id in urgent_now else 1,
+                )
             for job in unprepared_loads:
                 # If a flush wait() became urgent mid-loop, service ready urgent
-                # stores / reap completions before blocking on more CPU load gathers.
+                # stores / reap completions and yield out of background load gathers
+                # so the blocking flush wait() finishes immediately.
                 with self._lock:
-                    has_urgent = bool(self._urgent_job_ids)
-                if has_urgent:
+                    urgent_now = set(self._urgent_job_ids)
+                if urgent_now:
                     if self._inflight:
                         self._nrta_reap(wait_ms=0)
                     self._nrta_submit_ready()
+                    with self._lock:
+                        urgent_still = set(self._urgent_job_ids)
+                    if urgent_still and job.job_id not in urgent_still:
+                        break
                 self._nrta_prepare(job)
             self._nrta_submit_ready()
             self._nrta_reap()
@@ -2296,9 +2307,9 @@ class NeuronCPUOffloadingWorker(OffloadingWorker):
                 staging = self._staging_pool.acquire(staged_bytes)
                 if staging is None:
                     logger.debug(
-                        "CPU offloading async job %d: %d staged bytes do not fit the free staging "
+                        "CPU offloading async job %s: %d staged bytes do not fit the free staging "
                         "arena; moving those runs without staging",
-                        job.job_id,
+                        _job_ids_str(job),
                         staged_bytes,
                     )
             staged_groups: list[tuple[list, list[int], list[int]]] = []
@@ -2341,9 +2352,9 @@ class NeuronCPUOffloadingWorker(OffloadingWorker):
             job.args = (hosts, devs, tensor_counts, device_ids, host_ids, block_counts)
         except Exception:
             logger.exception(
-                "CPU offloading async %s prepare failed for job %d",
+                "CPU offloading async %s prepare failed for job %s",
                 "store" if job.to_host else "load",
-                job.job_id,
+                _job_ids_str(job),
             )
             job.failed = True
             job.args = None
@@ -2398,29 +2409,33 @@ class NeuronCPUOffloadingWorker(OffloadingWorker):
         urgent = self._urgent_job_ids
         block_sets = [_job_block_sets(j) for j in pending_list]
 
-        # Track cumulative block sets of jobs preceding index i.
-        prefix_devs: list[set[tuple[int, int]]] = []
-        prefix_hosts: list[set[int]] = []
-        acc_d: set[tuple[int, int]] = set()
-        acc_h: set[int] = set()
-        for d, h in block_sets:
-            prefix_devs.append(set(acc_d))
-            prefix_hosts.append(set(acc_h))
-            acc_d.update(d)
-            acc_h.update(h)
+        # Seed running hazard sets with currently in-flight jobs (owned exclusively
+        # by the transfer thread) so a conflicting pending job can never launch while
+        # an earlier DMA or deferred CPU scatter still touches the same blocks.
+        inflight_devs: set[tuple[int, int]] = set()
+        inflight_hosts: set[int] = set()
+        for inf_job in self._inflight:
+            inf_d, inf_h = _job_block_sets(inf_job)
+            inflight_devs.update(inf_d)
+            inflight_hosts.update(inf_h)
 
-        # Find highest-priority eligible seed job.
+        # Single-pass O(M * B) seed selection with cumulative hazard sets (avoiding
+        # O(M^2 * B) set deep-copies while holding self._lock).
+        acc_d = set(inflight_devs)
+        acc_h = set(inflight_hosts)
         best_idx: int | None = None
         best_key: tuple[int, int, int] | None = None
         for idx, job in enumerate(pending_list):
-            if not job.failed and not self._gate_open(job):
-                continue
-            if not job.to_host and not job.prepared:
-                continue
             d_i, h_i = block_sets[idx]
-            if not d_i.isdisjoint(prefix_devs[idx]) or not h_i.isdisjoint(
-                prefix_hosts[idx]
-            ):
+            eligible = (
+                (job.failed or self._gate_open(job))
+                and (job.to_host or job.prepared)
+                and d_i.isdisjoint(acc_d)
+                and h_i.isdisjoint(acc_h)
+            )
+            acc_d.update(d_i)
+            acc_h.update(h_i)
+            if not eligible:
                 continue
             is_urgent = 0 if job.job_id in urgent else 1
             is_store = 0 if job.to_host else 1
@@ -2440,11 +2455,14 @@ class NeuronCPUOffloadingWorker(OffloadingWorker):
             self._pending = deque(pending_list)
             return seed
 
-        # Cap batch bytes to currently FREE contiguous staging bytes so coalescing
-        # never overshoots the staging arena and forces unstaged per-block DMAs.
+        # Cap batch bytes to 4096-aligned currently FREE contiguous staging bytes so
+        # _StagingPool.acquire()'s alignment rounding never overshoots and falls back
+        # to unstaged per-block DMAs.
         staging_pool = getattr(self, "_staging_pool", None)
         if staging_pool is not None and staging_pool.num_bytes > 0:
-            byte_cap = staging_pool.max_free_bytes()
+            byte_cap = (
+                staging_pool.max_free_bytes() // _STAGING_ALIGN_BYTES
+            ) * _STAGING_ALIGN_BYTES
         else:
             byte_cap = 64 << 20
 
@@ -2467,7 +2485,11 @@ class NeuronCPUOffloadingWorker(OffloadingWorker):
         batch_bytes = seed.num_bytes
         batch_devs = set(block_sets[best_idx][0])
         batch_hosts = set(block_sets[best_idx][1])
+        seed_is_urgent = seed.job_id in urgent
 
+        # When flushing an urgent wait() job, NEVER piggyback non-urgent background
+        # stores onto it (which would stall the blocking decode step by tens of ms
+        # and couple the urgent flush's fault domain to unrelated background stores).
         cand_order = sorted(
             (
                 i
@@ -2478,6 +2500,7 @@ class NeuronCPUOffloadingWorker(OffloadingWorker):
                 and not pending_list[i].prepared
                 and pending_list[i].groups
                 and self._gate_open(pending_list[i])
+                and (not seed_is_urgent or pending_list[i].job_id in urgent)
                 and not (
                     half_deadline > 0
                     and (now - pending_list[i].enqueued) >= half_deadline
@@ -2490,7 +2513,12 @@ class NeuronCPUOffloadingWorker(OffloadingWorker):
             if batch_bytes + cand.num_bytes > byte_cap:
                 continue
             d_i, h_i = block_sets[idx]
-            if not d_i.isdisjoint(batch_devs) or not h_i.isdisjoint(batch_hosts):
+            if (
+                not d_i.isdisjoint(batch_devs)
+                or not h_i.isdisjoint(batch_hosts)
+                or not d_i.isdisjoint(inflight_devs)
+                or not h_i.isdisjoint(inflight_hosts)
+            ):
                 continue
             # Must not conflict with any earlier job that is NOT also picked.
             conflict = False

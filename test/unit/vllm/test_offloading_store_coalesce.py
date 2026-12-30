@@ -280,19 +280,22 @@ def test_1c_coalesce_skips_jobs_past_half_deadline():
 
 
 def test_1c_urgent_flush_prioritized_in_submit_reap_and_mid_load_gather():
-    """Urgent flush job_ids are submitted before background loads, reaped first, and preempt
-    queued unprepared load gathers in _nrta_pass()."""
+    """Urgent flush job_ids are submitted before background loads, NEVER piggyback
+    unrelated non-urgent background stores (fault/stall isolation), and are reaped first."""
     w = _mk_worker(coalesce=True)
     bg_load = _mk_job(1, to_host=False, prepared=True)
     bg_store = _mk_job(2, to_host=True)
-    urgent_store = _mk_job(3, to_host=True)
-    w._urgent_job_ids.add(3)
-    w._pending.extend([bg_load, bg_store, urgent_store])
+    urgent_store_a = _mk_job(3, to_host=True)
+    urgent_store_b = _mk_job(4, to_host=True)
+    w._urgent_job_ids.update({3, 4})
+    w._pending.extend([bg_load, bg_store, urgent_store_a, urgent_store_b])
 
     popped = w._pop_next_ready_coalesced()
     ids = [s.job_id for s in _job_constituents(popped)]
     assert ids[0] == 3  # urgent store seeded first
-    assert set(ids) == {2, 3}  # coalesced with disjoint bg_store ahead of bg_load!
+    # Coalesces ONLY with other urgent stores (4), NEVER piggybacking bg_store (2)!
+    assert set(ids) == {3, 4}
+    assert [j.job_id for j in w._pending] == [1, 2]
 
     # Reap priority: urgent inflight checked before non-urgent load
     reap_order = []
@@ -310,7 +313,7 @@ def test_1c_urgent_flush_prioritized_in_submit_reap_and_mid_load_gather():
 
 def test_1c_nrta_pass_reaps_before_load_gather_and_preempts_for_urgent():
     """_nrta_pass reaps inflight transfers (0 ms) and submits stores BEFORE preparing loads,
-    and checks _urgent_job_ids mid-loop."""
+    and breaks out of background load gathers immediately when an urgent flush remains."""
     w = _mk_worker(coalesce=True)
     events = []
     inf = _mk_job(99, to_host=True)
@@ -333,9 +336,10 @@ def test_1c_nrta_pass_reaps_before_load_gather_and_preempts_for_urgent():
 
     w._nrta_prepare = _prep
     w._nrta_pass()
-    assert events[:4] == ["reap:0", "submit", "prep:1", "reap:0"]
-    assert events[4] == "submit"
-    assert events[5] == "prep:2"
+    # Must reap & submit for urgent 50 AND break before blocking on background prep:2!
+    assert events == ["reap:0", "submit", "prep:1", "reap:0", "submit", "submit", "reap:10"]
+    assert l1.prepared is True
+    assert l2.prepared is False
 
 
 def test_1c_store_coalesce_lowers_stage_min_blocks_for_stores_only():
