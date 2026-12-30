@@ -772,3 +772,121 @@ def test_1b_prioritize_kv_holding_exception_restores_waiting_and_caps():
     assert [r.request_id for r in s.waiting] == ["w0"]
     assert s.max_num_running_reqs == 24
     assert s.max_num_active_reqs == 24
+
+
+def _run_real_vllm_admission_loop(s, finished: set[str]):
+    """Faithfully mirrors vLLM 0.32 Scheduler.schedule(): promotes ALL ready
+    kv_holding_waiting and waiting requests while len(running) + len(kv_holding_waiting)
+    < max_num_active_reqs, then enforces `assert len(s.running) <= s.max_num_running_reqs`."""
+    scheduled: dict[str, int] = {}
+    # 1. Promote ready kv_holding_waiting entries (matches vLLM while-loop invariant:
+    #    moving kv_holding -> running keeps len(running) + len(kv_holding) constant!).
+    remaining_kv = []
+    while s.kv_holding_waiting and len(s.running) + len(s.kv_holding_waiting) < s.max_num_active_reqs:
+        req = s.kv_holding_waiting.pop_request()
+        if req.request_id in finished:
+            req.status = RequestStatus.RUNNING
+            s.running.append(req)
+            scheduled[req.request_id] = 500
+        else:
+            remaining_kv.append(req)
+    if remaining_kv:
+        rest = list(s.kv_holding_waiting)
+        s.kv_holding_waiting.clear()
+        s.kv_holding_waiting.extend(remaining_kv)
+        s.kv_holding_waiting.extend(rest)
+    # 2. Admit waiting entries while active slots remain.
+    while s.waiting and len(s.running) + len(s.kv_holding_waiting) < s.max_num_active_reqs:
+        req = s.waiting.pop_request()
+        req.status = RequestStatus.RUNNING
+        s.running.append(req)
+        scheduled[req.request_id] = 500
+    # 3. Exact vLLM v1/core/sched/scheduler.py:1409 invariant!
+    assert len(s.running) <= s.max_num_running_reqs, (
+        f"vLLM line 1409 violation: len(running)={len(s.running)} > "
+        f"max_num_running_reqs={s.max_num_running_reqs}"
+    )
+    if not scheduled:
+        return _empty_out()
+    return _tok_out(scheduled)
+
+
+@pytest.mark.parametrize("prioritize", [True, False])
+@pytest.mark.parametrize("n_decodes,n_kv_ready,n_kv_loading", [
+    (22, 2, 0),  # exact full capacity, 2 ready
+    (10, 3, 2),  # partial capacity (widened_active < max_active_room!), 3 ready + 2 loading + waiting
+    (20, 4, 0),  # 4 ready at full capacity
+])
+def test_multi_ready_kv_holding_never_violates_vllm_max_num_running_reqs_assert(
+    prioritize, n_decodes, n_kv_ready, n_kv_loading
+):
+    """Prod crash regression (vllm/v1/core/sched/scheduler.py:1409):
+    When >= 2 kv_holding_waiting requests finish KV offload in the same step,
+    both Pass 1 (prioritize=True) and Stage 1 livelock retry (prioritize=False)
+    must cap visible ready kv_holding_waiting to promo_slots and hide waiting so
+    vLLM's base loop promotes at most promo_slots and never trips
+    `assert len(self.running) <= self.max_num_running_reqs`."""
+    decodes = [
+        _Req(f"d{i}", prompt_len=100, computed=150, status=RequestStatus.RUNNING)
+        for i in range(n_decodes)
+    ]
+    waiters = [_Req("w0", prompt_len=500), _Req("w1", prompt_len=500)]
+    kv_q = [
+        _Req(f"load_{i}", prompt_len=500, status=RequestStatus.WAITING_FOR_REMOTE_KVS)
+        for i in range(n_kv_loading)
+    ] + [
+        _Req(f"done_{i}", prompt_len=500, status=RequestStatus.WAITING_FOR_REMOTE_KVS)
+        for i in range(n_kv_ready)
+    ]
+    finished = {f"done_{i}" for i in range(n_kv_ready)}
+    s = _make_kv_holding_sched(
+        decodes, waiters, kv_q, finished, max_reqs=24, max_prefills=1, prioritize=prioritize
+    )
+    orig_queue = s.kv_holding_waiting
+
+    s._call_base_schedule = lambda throttle_prefills=False: _run_real_vllm_admission_loop(
+        s, finished
+    )
+    out = s._schedule()
+
+    assert out.num_scheduled_tokens == {"done_0": 500}
+    assert s.kv_holding_waiting is orig_queue
+    assert isinstance(s.kv_holding_waiting, _FakeFCFSRequestQueue)
+    expected_remaining = [f"done_{i}" for i in range(1, n_kv_ready)] + [
+        f"load_{i}" for i in range(n_kv_loading)
+    ]
+    assert [r.request_id for r in s.kv_holding_waiting] == expected_remaining
+    assert [r.request_id for r in s.waiting] == ["w0", "w1"]
+    assert len(s.running) == n_decodes + 1
+    assert s.max_num_running_reqs == 24
+    assert s.max_num_active_reqs == 24
+
+
+def test_multi_ready_kv_holding_exception_restores_all_hidden_entries_in_order():
+    """Exception during base schedule must restore hidden excess ready kv_holding_waiting
+    entries in exact FCFS order while preserving FCFSRequestQueue identity."""
+    decodes = [_Req(f"d{i}", prompt_len=100, computed=150, status=RequestStatus.RUNNING) for i in range(10)]
+    kv_q = [
+        _Req("load_0", prompt_len=500, status=RequestStatus.WAITING_FOR_REMOTE_KVS),
+        _Req("done_0", prompt_len=500, status=RequestStatus.WAITING_FOR_REMOTE_KVS),
+        _Req("done_1", prompt_len=500, status=RequestStatus.WAITING_FOR_REMOTE_KVS),
+        _Req("done_2", prompt_len=500, status=RequestStatus.WAITING_FOR_REMOTE_KVS),
+    ]
+    s = _make_kv_holding_sched(
+        decodes, [_Req("w0", prompt_len=500)], kv_q, {"done_0", "done_1", "done_2"},
+        max_reqs=24, max_prefills=1, prioritize=True,
+    )
+    orig_queue = s.kv_holding_waiting
+
+    def _boom(throttle_prefills=False):
+        assert [r.request_id for r in s.kv_holding_waiting] == ["done_0", "load_0"]
+        raise RuntimeError("injected")
+
+    s._call_base_schedule = _boom
+    with pytest.raises(RuntimeError, match="injected"):
+        s._schedule()
+    assert s.kv_holding_waiting is orig_queue
+    assert [r.request_id for r in s.kv_holding_waiting] == ["done_0", "done_1", "done_2", "load_0"]
+    assert [r.request_id for r in s.waiting] == ["w0"]
+    assert s.max_num_running_reqs == 24
+    assert s.max_num_active_reqs == 24

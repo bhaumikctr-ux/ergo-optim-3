@@ -4342,15 +4342,57 @@ class NeuronScheduler(Scheduler):
         # Step 4: Delegate to parent scheduler (sync or async)
         # The base admits waiting requests against max_num_active_reqs but
         # asserts len(running) <= max_num_running_reqs, so lower both.
+        def _is_promotable_kv_holding(req: Request) -> bool:
+            if req.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
+                return req.request_id in self.finished_recving_kv_req_ids
+            return not self._is_blocked_waiting_status(req.status)
+
+        def _hide_excess_promotable_kv_holding(limit: int) -> list[Request]:
+            """Temporarily hide promotable kv_holding_waiting entries beyond ``limit``
+            in-place (preserving vLLM's FCFSRequestQueue subclass).
+
+            When max_num_active_reqs is widened to ``limit + len(kv_holding_waiting)``
+            while max_num_running_reqs == limit, promoting kv_holding_waiting -> running
+            leaves ``len(running) + len(kv_holding_waiting)`` constant, so vLLM's base
+            loop would otherwise promote EVERY ready entry and trip
+            ``assert len(self.running) <= self.max_num_running_reqs``.
+            """
+            kept: list[Request] = []
+            hidden: list[Request] = []
+            promotable_seen = 0
+            for req in self.kv_holding_waiting:
+                if _is_promotable_kv_holding(req):
+                    if promotable_seen < limit:
+                        kept.append(req)
+                        promotable_seen += 1
+                    else:
+                        hidden.append(req)
+                else:
+                    kept.append(req)
+            if hidden:
+                self.kv_holding_waiting.clear()
+                self.kv_holding_waiting.extend(kept)
+            return hidden
+
+        def _restore_hidden_kv_holding(hidden: list[Request]) -> None:
+            if not hidden:
+                return
+            remaining = list(self.kv_holding_waiting)
+            still_ready = [r for r in remaining if _is_promotable_kv_holding(r)]
+            still_loading = [r for r in remaining if not _is_promotable_kv_holding(r)]
+            self.kv_holding_waiting.clear()
+            self.kv_holding_waiting.extend(still_ready)
+            self.kv_holding_waiting.extend(hidden)
+            self.kv_holding_waiting.extend(still_loading)
+
         prioritize_kv_holding = bool(
             getattr(self, "prioritize_completed_kv_holding", False)
         )
         ready_kv_holding: list[Request] = []
         if prioritize_kv_holding and self.kv_holding_waiting:
-            finished_kv_ids = self.finished_recving_kv_req_ids
             still_loading: list[Request] = []
             for req in self.kv_holding_waiting:
-                if req.request_id in finished_kv_ids:
+                if _is_promotable_kv_holding(req):
                     ready_kv_holding.append(req)
                 else:
                     still_loading.append(req)
@@ -4363,6 +4405,7 @@ class NeuronScheduler(Scheduler):
         original_max_num_running_reqs = self.max_num_running_reqs
         original_max_num_active_reqs = self.max_num_active_reqs
         pass1_hide_waiting = False
+        pass1_saved_kv_holding: list[Request] = []
         if max_num_running_reqs_override is not None:
             self.max_num_running_reqs = max_num_running_reqs_override
             self.max_num_active_reqs = min(
@@ -4370,9 +4413,10 @@ class NeuronScheduler(Scheduler):
             )
             # Opt-in pass-1 promotion for already-completed kv_holding_waiting waiters
             # (strictly Branch 3.2: not self.running, never while an ongoing prefill runs).
-            # Hides self.waiting during this pass so ready kv_holding waiters are neither
-            # blocked by an unschedulable waiting[0] nor allowed to over-admit past
-            # original_max_num_active_reqs at full capacity (e.g. 23+1=24).
+            # Hides self.waiting and any excess ready kv_holding_waiting beyond
+            # promo_slots so base scheduling can promote at most promo_slots entries
+            # without tripping `assert len(self.running) <= self.max_num_running_reqs`
+            # or over-admitting past original_max_num_active_reqs.
             if (
                 prioritize_kv_holding
                 and prefill_only_step
@@ -4390,6 +4434,9 @@ class NeuronScheduler(Scheduler):
                 )
                 promo_slots = min(max_num_running_reqs_override, max_active_room)
                 if promo_slots > 0:
+                    pass1_saved_kv_holding = _hide_excess_promotable_kv_holding(
+                        promo_slots
+                    )
                     self.max_num_running_reqs = promo_slots
                     self.max_num_active_reqs = promo_slots + len(
                         self.kv_holding_waiting
@@ -4418,11 +4465,13 @@ class NeuronScheduler(Scheduler):
         chunk_cap = self._interleave_prefill_chunk_cap(
             prefill_only_step, running_holdback
         )
-        kv_holding_before = len(self.kv_holding_waiting)
+        kv_holding_before = len(self.kv_holding_waiting) + len(pass1_saved_kv_holding)
         try:
             with self._prefill_chunk_budget(prefill_only_step, chunk_cap=chunk_cap):
                 scheduler_output = self._call_base_schedule(throttle_prefills)
         finally:
+            if pass1_saved_kv_holding:
+                _restore_hidden_kv_holding(pass1_saved_kv_holding)
             if pass1_saved_waiting is not None:
                 self.waiting.extend(pass1_saved_waiting)
             if hidden_from_pass is not None:
@@ -4485,11 +4534,12 @@ class NeuronScheduler(Scheduler):
             # Promoting an already-KV-holding waiter moves its seat from
             # kv_holding_waiting -> running (+0 net active seats), whereas the
             # base scheduler checks len(running) + len(kv_holding_waiting) <
-            # max_num_active_reqs BEFORE moving it. When at full capacity
-            # (e.g. 23 running + 1 kv_holding = 24, or 22 + 2 = 24), temporarily
-            # hide self.waiting so ONLY existing kv_holding_waiting seats can
-            # promote and brand-new waiters can never over-admit past
-            # original_max_num_active_reqs.
+            # max_num_active_reqs BEFORE moving it. Always hide self.waiting and
+            # any excess ready kv_holding_waiting beyond promo_slots whenever
+            # widening max_num_active_reqs > max_num_running_reqs so base
+            # scheduling can neither promote > promo_slots ready KV waiters nor
+            # admit extra self.waiting requests (either of which would trip
+            # `assert len(self.running) <= self.max_num_running_reqs`).
             widened_active = promo_slots + len(self.kv_holding_waiting)
             prev_active = min(
                 original_max_num_active_reqs, max_num_running_reqs_override
@@ -4497,6 +4547,10 @@ class NeuronScheduler(Scheduler):
             if promo_slots > 0 and (
                 widened_active > prev_active or waiting_refusal_blocked_ready_kv
             ):
+                retry_saved_kv_holding = _hide_excess_promotable_kv_holding(
+                    promo_slots
+                )
+                widened_active = promo_slots + len(self.kv_holding_waiting)
                 self.max_num_running_reqs = promo_slots
                 self.max_num_active_reqs = widened_active
                 self._failed_kv_allocation = None
@@ -4505,7 +4559,8 @@ class NeuronScheduler(Scheduler):
                 )
                 hidden_from_pass = self._hide_from_pass() if self._pass_only else None
                 hide_waiting = (
-                    widened_active > max_active_room
+                    widened_active > promo_slots
+                    or widened_active > max_active_room
                     or waiting_refusal_blocked_ready_kv
                 ) and bool(self.waiting)
                 saved_waiting = list(self.waiting) if hide_waiting else None
@@ -4517,6 +4572,8 @@ class NeuronScheduler(Scheduler):
                     ):
                         scheduler_output = self._call_base_schedule(throttle_prefills)
                 finally:
+                    if retry_saved_kv_holding:
+                        _restore_hidden_kv_holding(retry_saved_kv_holding)
                     if saved_waiting is not None:
                         self.waiting.extend(saved_waiting)
                     if hidden_from_pass is not None:
