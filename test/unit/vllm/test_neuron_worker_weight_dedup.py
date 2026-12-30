@@ -121,8 +121,8 @@ def test_1a_cpu_and_meta_compute_exact_same_bytes_for_identical_architecture(dev
 
 @pytest.mark.parametrize("device", ["cpu", "meta"])
 def test_1a_overlapping_and_disjoint_slices_interval_merge_exactly(device):
-    """Views sharing one backing storage must merge overlapping spans without double-counting
-    while preserving full byte counts for disjoint slices."""
+    """Views sharing one backing storage (contiguous OR non-contiguous/strided) count the
+    backing storage allocation exactly once without undercounting strided views."""
     slab = torch.empty(1024, dtype=torch.bfloat16, device=device)  # 2048 bytes
 
     class _OverlappingMod(nn.Module):
@@ -137,11 +137,23 @@ def test_1a_overlapping_and_disjoint_slices_interval_merge_exactly(device):
     class _DisjointMod(nn.Module):
         def __init__(self):
             super().__init__()
-            self.a = nn.Parameter(slab[0:100], requires_grad=False)    # 200 B
-            self.b = nn.Parameter(slab[200:350], requires_grad=False)  # 300 B
-            self.c = nn.Parameter(slab[300:450], requires_grad=False)  # overlaps b by 50 elems -> [200, 450) = 500 B
+            self.a = nn.Parameter(slab[0:100], requires_grad=False)
+            self.b = nn.Parameter(slab[200:350], requires_grad=False)
+            self.c = nn.Parameter(slab[300:450], requires_grad=False)
 
-    assert _make_worker(_DisjointMod())._get_byte_used_from_model() == 700
+    # All 3 views pin the full 2048-byte backing storage in HBM.
+    assert _make_worker(_DisjointMod())._get_byte_used_from_model() == 2048
+
+    base2d = torch.empty(100, 100, dtype=torch.float32, device=device)  # 40,000 bytes
+
+    class _StridedMod(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.left = nn.Parameter(base2d[:, :50], requires_grad=False)
+            self.right = nn.Parameter(base2d[:, 50:], requires_grad=False)
+
+    # Must count full 40,000-byte storage (NOT 20,200-byte contiguous offset+nbytes undercount).
+    assert _make_worker(_StridedMod())._get_byte_used_from_model() == 40000
 
 
 def test_1a_zero_byte_and_mock_tensors_handled_safely():
@@ -244,23 +256,28 @@ def test_1a_dflash_cpu_compile_mirrors_alias_target_head(monkeypatch, alias_env)
 
 def test_1a_inductor_cache_kv_sizing_keys_draft_alias_only_when_enabled(monkeypatch):
     """Default DRAFT_ALIAS_BEFORE_LOAD=0 must NOT alter _kv_cache_sizing keys;
-    DRAFT_ALIAS_BEFORE_LOAD=1 MUST change _kv_cache_sizing so KV dim-0 never collides."""
-    cfg = SimpleNamespace(
-        cache_config=SimpleNamespace(
-            gpu_memory_utilization=0.80,
-            num_gpu_blocks_override=None,
-            kv_cache_memory_bytes=None,
-        )
+    DRAFT_ALIAS_BEFORE_LOAD=1 MUST change _kv_cache_sizing for dspark/dflash
+    while leaving non-spec configs unchanged."""
+    cache_cfg = SimpleNamespace(
+        gpu_memory_utilization=0.80,
+        num_gpu_blocks_override=None,
+        kv_cache_memory_bytes=None,
     )
+    cfg_spec = SimpleNamespace(
+        cache_config=cache_cfg,
+        speculative_config=SimpleNamespace(method="dspark"),
+    )
+    cfg_nospec = SimpleNamespace(cache_config=cache_cfg, speculative_config=None)
     monkeypatch.delenv("VLLM_NEURON_DRAFT_ALIAS_BEFORE_LOAD", raising=False)
     monkeypatch.delenv("VLLM_NEURON_KV_SPLIT_POOL", raising=False)
-    off = IC._kv_cache_sizing(cfg)
+    off = IC._kv_cache_sizing(cfg_spec)
     assert "draft_alias_before_load" not in off
 
     monkeypatch.setenv("VLLM_NEURON_DRAFT_ALIAS_BEFORE_LOAD", "0")
-    assert IC._kv_cache_sizing(cfg) == off
+    assert IC._kv_cache_sizing(cfg_spec) == off
 
     monkeypatch.setenv("VLLM_NEURON_DRAFT_ALIAS_BEFORE_LOAD", "1")
-    on = IC._kv_cache_sizing(cfg)
+    on = IC._kv_cache_sizing(cfg_spec)
     assert on["draft_alias_before_load"] is True
     assert on != off
+    assert "draft_alias_before_load" not in IC._kv_cache_sizing(cfg_nospec)

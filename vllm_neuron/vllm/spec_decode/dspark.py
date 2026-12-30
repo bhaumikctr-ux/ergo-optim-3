@@ -258,16 +258,19 @@ class DSparkProposer(DFlashProposer):
         self._idle_slot_hashes: dict[int, list[tuple[int, bytes]]] = {}
         # Idle HBM slot -> (ring_start_pos, max_written_pos) describing the contiguous warm range.
         self._idle_slot_coverage: dict[int, tuple[int, int]] = {}
-        # Reverse index for O(1) longest-prefix lookup over idle HBM slots: digest -> (slot, end_pos).
-        self._idle_hash_to_slot: dict[bytes, tuple[int, int]] = {}
+        # Reverse index for O(1) longest-prefix lookup over idle HBM slots:
+        # digest -> OrderedDict[slot, end_pos] (MRU owner last; multi-owner prevents orphaning).
+        self._idle_hash_to_slot: dict[bytes, OrderedDict[int, int]] = {}
         # Tier-2 Host-RAM warm ring cache (LRU):
         #   digest -> (orig_replica, end_pos, hashes_list, ring_start_pos, max_written_pos).
         # Identical metadata on all ranks; tensor payload stored ONLY on the owning replica rank.
         self._host_ring_meta: OrderedDict[
             bytes, tuple[int, int, list[tuple[int, bytes]], int, int]
         ] = OrderedDict()
-        self._host_ring_hash_to_key: dict[bytes, tuple[bytes, int]] = {}
+        # Reverse index: digest -> OrderedDict[key_digest, match_pos] (MRU owner last).
+        self._host_ring_hash_to_key: dict[bytes, OrderedDict[bytes, int]] = {}
         self._host_ring_tensors: dict[bytes, Any] = {}
+        self._prefix_cache_reset_gen: int = 0
         self._async_drain_fn: Any = None
         self.ring_cache_stats: dict[str, int] = {
             "hbm_hits": 0,
@@ -370,24 +373,42 @@ class DSparkProposer(DFlashProposer):
         backbone = getattr(base, "model", None) if base is not None else None
         return int(getattr(backbone, "ring_groups", 1))
 
+    def reset_prefix_cache(self) -> None:
+        """Clear all idle HBM and Host-RAM ring prefix-cache indices/snapshots.
+
+        Preserves active ``_slot_of`` and ``_free_slots`` order identically across
+        all TP ranks; subsequent allocations treat cleared slots as cold misses
+        and invoke ``free_slot()`` before reuse.
+        """
+        self._idle_slot_hashes.clear()
+        self._idle_slot_coverage.clear()
+        self._idle_hash_to_slot.clear()
+        self._host_ring_meta.clear()
+        self._host_ring_hash_to_key.clear()
+        self._host_ring_tensors.clear()
+
     def _clear_idle_slot_index(self, slot: int) -> None:
         self._idle_slot_coverage.pop(slot, None)
         old_hashes = self._idle_slot_hashes.pop(slot, None)
         if not old_hashes:
             return
         for _, digest in old_hashes:
-            cur = self._idle_hash_to_slot.get(digest)
-            if cur is not None and cur[0] == slot:
-                self._idle_hash_to_slot.pop(digest, None)
+            owners = self._idle_hash_to_slot.get(digest)
+            if owners is not None:
+                owners.pop(slot, None)
+                if not owners:
+                    self._idle_hash_to_slot.pop(digest, None)
 
     def _evict_host_entry(self, key_digest: bytes) -> None:
         meta = self._host_ring_meta.pop(key_digest, None)
         self._host_ring_tensors.pop(key_digest, None)
         if meta is not None:
             for _, d in meta[2]:
-                cur = self._host_ring_hash_to_key.get(d)
-                if cur is not None and cur[0] == key_digest:
-                    self._host_ring_hash_to_key.pop(d, None)
+                owners = self._host_ring_hash_to_key.get(d)
+                if owners is not None:
+                    owners.pop(key_digest, None)
+                    if not owners:
+                        self._host_ring_hash_to_key.pop(d, None)
 
     def _store_slot_to_host(
         self,
@@ -412,7 +433,9 @@ class DSparkProposer(DFlashProposer):
         snap = base.model.snapshot_slot_to_host(slot)
         self._host_ring_meta[key_digest] = (orig_replica, key_pos, hashes, ring_start, max_written)
         for end_pos, d in hashes:
-            self._host_ring_hash_to_key[d] = (key_digest, end_pos)
+            owners = self._host_ring_hash_to_key.setdefault(d, OrderedDict())
+            owners[key_digest] = end_pos
+            owners.move_to_end(key_digest)
         if snap is not None:
             self._host_ring_tensors[key_digest] = snap
         self.ring_cache_stats["host_stores"] += 1
@@ -425,6 +448,7 @@ class DSparkProposer(DFlashProposer):
         """
         if not self._prefix_cache_on:
             return
+        seen_authoritative: set[str] = set()
         for new_req in getattr(scheduler_output, "scheduled_new_reqs", None) or ():
             req_id = getattr(new_req, "req_id", None)
             prompt_ids = getattr(new_req, "prompt_token_ids", None)
@@ -435,6 +459,7 @@ class DSparkProposer(DFlashProposer):
             self._req_initial_computed[req_id] = init_comp
             self._req_num_computed[req_id] = init_comp
             self._req_prefix_hashes[req_id] = compute_prefix_block_hashes(prompt_ids)
+            seen_authoritative.add(req_id)
         cached = getattr(scheduler_output, "scheduled_cached_reqs", None)
         if cached is not None:
             for req_id, n_comp in zip(
@@ -442,15 +467,16 @@ class DSparkProposer(DFlashProposer):
                 getattr(cached, "num_computed_tokens", ()) or (),
             ):
                 if req_id in self._req_prompt_len:
-                    self._req_num_computed[req_id] = max(
-                        self._req_num_computed.get(req_id, 0), int(n_comp)
-                    )
+                    # Use scheduler_output's authoritative num_computed_tokens directly
+                    # rather than a monotonic max(), which would ratchet upward across
+                    # async speculative rejections and prematurely discard warm hashes.
+                    self._req_num_computed[req_id] = int(n_comp)
+                    seen_authoritative.add(req_id)
         if requests_map is not None:
             for req_id, req_state in requests_map.items():
-                if req_id in self._req_prompt_len:
-                    self._req_num_computed[req_id] = max(
-                        self._req_num_computed.get(req_id, 0),
-                        int(getattr(req_state, "num_computed_tokens", 0) or 0),
+                if req_id in self._req_prompt_len and req_id not in seen_authoritative:
+                    self._req_num_computed[req_id] = int(
+                        getattr(req_state, "num_computed_tokens", 0) or 0
                     )
         spec_map = getattr(scheduler_output, "scheduled_spec_decode_tokens", None) or {}
         for req_id, n_sched in (getattr(scheduler_output, "num_scheduled_tokens", None) or {}).items():
@@ -488,46 +514,55 @@ class DSparkProposer(DFlashProposer):
         # Prefix-persistent lookup (deterministic across all TP ranks):
         # 1) Try longest matching idle HBM ring slot whose retained window overlaps [0, end_pos).
         hashes = self._req_prefix_hashes.get(req_id) or ()
+        init_comp = self._req_initial_computed.get(req_id, 0)
         for end_pos, digest in reversed(hashes):
-            hit = self._idle_hash_to_slot.get(digest)
-            if hit is not None:
-                hit_slot, _ = hit
-                if hit_slot in self._free_slots:
-                    ring_start, max_written = self._idle_slot_coverage.get(hit_slot, (0, end_pos))
-                    eff_start = max(ring_start, max_written - self.window)
-                    if end_pos <= eff_start:
-                        continue
-                    self._free_slots.remove(hit_slot)
-                    self._clear_idle_slot_index(hit_slot)
-                    self._drain_async()
-                    with step_timing.span("ring_clear"):
-                        base.model.truncate_slot(hit_slot, end_pos)
-                    self._slot_of[req_id] = hit_slot
-                    self._req_ring_start_pos[req_id] = eff_start
-                    self.ring_cache_stats["hbm_hits"] += 1
-                    return hit_slot
+            owners = self._idle_hash_to_slot.get(digest)
+            if not owners:
+                continue
+            for hit_slot, _ in reversed(list(owners.items())):
+                if hit_slot not in self._free_slots:
+                    continue
+                ring_start, max_written = self._idle_slot_coverage.get(hit_slot, (0, end_pos))
+                eff_start = max(ring_start, max_written - self.window)
+                if end_pos <= eff_start:
+                    continue
+                self._free_slots.remove(hit_slot)
+                self._clear_idle_slot_index(hit_slot)
+                self._drain_async()
+                with step_timing.span("ring_clear"):
+                    base.model.truncate_slot(hit_slot, end_pos)
+                self._slot_of[req_id] = hit_slot
+                # If target KV prefix hit beyond end_pos (end_pos < init_comp), positions
+                # [end_pos, init_comp) stay RING_EMPTY; start contiguous coverage at init_comp
+                # so no unwritten hole is ever advertised as warm on release.
+                self._req_ring_start_pos[req_id] = (
+                    eff_start if end_pos >= init_comp else init_comp
+                )
+                self.ring_cache_stats["hbm_hits"] += 1
+                return hit_slot
 
         # 2) Try Tier-2 Host-RAM warm ring cache on a free slot owned by the same KV replica.
         if self._host_ring_capacity > 0 and hashes:
             groups = self._ring_groups()
             for end_pos, digest in reversed(hashes):
-                host_hit = self._host_ring_hash_to_key.get(digest)
-                if host_hit is None:
+                host_owners = self._host_ring_hash_to_key.get(digest)
+                if not host_owners:
                     continue
-                key_digest, match_pos = host_hit
-                meta = self._host_ring_meta.get(key_digest)
-                if meta is None:
-                    continue
-                orig_replica, _, _, ring_start, max_written = meta
-                eff_start = max(ring_start, max_written - self.window)
-                if match_pos <= eff_start:
-                    continue
-                chosen = None
-                for cand in self._free_slots:
-                    if groups == 1 or (cand % groups == orig_replica):
-                        chosen = cand
-                        break
-                if chosen is not None:
+                for key_digest, match_pos in reversed(list(host_owners.items())):
+                    meta = self._host_ring_meta.get(key_digest)
+                    if meta is None:
+                        continue
+                    orig_replica, _, _, ring_start, max_written = meta
+                    eff_start = max(ring_start, max_written - self.window)
+                    if match_pos <= eff_start:
+                        continue
+                    chosen = None
+                    for cand in self._free_slots:
+                        if groups == 1 or (cand % groups == orig_replica):
+                            chosen = cand
+                            break
+                    if chosen is None:
+                        continue
                     self._free_slots.remove(chosen)
                     evicted_hashes = self._idle_slot_hashes.get(chosen)
                     evicted_cov = self._idle_slot_coverage.get(chosen)
@@ -547,7 +582,9 @@ class DSparkProposer(DFlashProposer):
                     # while the owning rank may return False (after calling free_slot(chosen)).
                     # Diverging _req_ring_start_pos would diverge usable_hashes/can_cache in
                     # release_requests() and desync _free_slots across TP ranks.
-                    self._req_ring_start_pos[req_id] = eff_start
+                    self._req_ring_start_pos[req_id] = (
+                        eff_start if match_pos >= init_comp else init_comp
+                    )
                     if restored is False:
                         self.ring_cache_stats["misses"] += 1
                         return chosen
@@ -565,7 +602,7 @@ class DSparkProposer(DFlashProposer):
         with step_timing.span("ring_clear"):
             base.model.free_slot(slot)
         self._slot_of[req_id] = slot
-        self._req_ring_start_pos[req_id] = self._req_initial_computed.get(req_id, 0)
+        self._req_ring_start_pos[req_id] = init_comp
         self.ring_cache_stats["misses"] += 1
         return slot
 
@@ -603,7 +640,9 @@ class DSparkProposer(DFlashProposer):
                 self._idle_slot_hashes[slot] = usable_hashes
                 self._idle_slot_coverage[slot] = (ring_start, max_written)
                 for end_pos, digest in usable_hashes:
-                    self._idle_hash_to_slot[digest] = (slot, end_pos)
+                    owners = self._idle_hash_to_slot.setdefault(digest, OrderedDict())
+                    owners[slot] = end_pos
+                    owners.move_to_end(slot)
                 self._free_slots.append(slot)  # MRU end
             else:
                 if self._prefix_cache_on:
@@ -620,12 +659,22 @@ class DSparkProposer(DFlashProposer):
         """Return the slots of finished and of preempted requests. A preempted request leaves the batch without
         finishing and recomputes when resumed (its new slot is cleared then); keeping its slot would let more
         requests than slots hold one under async scheduling."""
+        reset_gen = int(getattr(scheduler_output, "prefix_cache_reset_gen", 0) or 0)
+        reset_triggered = reset_gen > getattr(self, "_prefix_cache_reset_gen", 0)
+        if reset_triggered:
+            self._prefix_cache_reset_gen = reset_gen
+            self.reset_prefix_cache()
         finished = set(scheduler_output.finished_req_ids)
         preempted = set(getattr(scheduler_output, "preempted_req_ids", None) or ())
+        cached = getattr(scheduler_output, "scheduled_cached_reqs", None)
+        resumed = set(getattr(cached, "resumed_req_ids", None) or ())
+        # Resumed requests were preempted and must release any stale dirty ring slot
+        # (uncacheable) even if preempted_req_ids was absent on an earlier step.
+        preempted |= resumed
         done = finished | preempted
         # Slot order, not set order: a set of strings iterates differently in each worker process, and with the
         # split ring every rank must hold the same request in the same slot.
-        cacheable = finished - preempted
+        cacheable = set() if reset_triggered else (finished - preempted)
         self.release_requests([r for r in self._slot_of if r in done], cacheable_req_ids=cacheable)
         # Also evict per-request prefix-cache metadata for requests that finished, aborted,
         # or were preempted before ever claiming a ring slot in _slot_of.

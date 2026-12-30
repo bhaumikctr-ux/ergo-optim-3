@@ -1621,12 +1621,15 @@ class NeuronWorker(WorkerBase):
         return available
 
     @staticmethod
-    def _tensor_storage_span(tensor: torch.Tensor) -> tuple[tuple, int, int] | None:
-        """Return ``(storage_key, start_byte, end_byte)`` for weight accounting, or ``None`` if empty.
+    def _tensor_storage_bytes(tensor: torch.Tensor) -> tuple[tuple, int] | None:
+        """Return ``(storage_key, backing_bytes)`` for HBM weight accounting, or ``None`` if empty.
 
-        Keys backing storage by live device/CPU ``data_ptr()`` when non-zero, falling back to
-        ``storage._cdata`` (which stays stable and shared across aliases/views on ``meta``
-        tensors during ``VLLM_NEURON_CPU_COMPILE=1``), and finally ``id(tensor)`` for mocks.
+        Deduplicates per unique backing storage using ``storage.nbytes()`` (which matches
+        true HBM allocation even for non-contiguous/strided views such as ``base[:, :50]``
+        and ``base[:, 50:]``, where contiguous ``offset + tensor.nbytes`` would undercount
+        by ~2x). Keys storage by live device/CPU ``data_ptr()`` when non-zero, falling back
+        to ``storage._cdata`` (stable and shared across aliases/views on ``meta`` tensors
+        during ``VLLM_NEURON_CPU_COMPILE=1``), and finally ``id(tensor)`` for mocks.
         """
         nbytes = int(getattr(tensor, "nbytes", 0))
         if nbytes <= 0:
@@ -1656,51 +1659,41 @@ class NeuronWorker(WorkerBase):
                     pass
 
         if storage_key is None:
-            return (("id", id(tensor)), 0, nbytes)
+            return (("id", id(tensor)), nbytes)
 
-        offset = 0
+        sbytes = nbytes
         try:
-            offset = int(tensor.storage_offset()) * int(tensor.element_size())
+            raw_sbytes = int(storage.nbytes())
+            if raw_sbytes > 0:
+                sbytes = max(raw_sbytes, nbytes)
         except Exception:
-            offset = 0
-        return (storage_key, offset, offset + nbytes)
+            pass
+        return (storage_key, sbytes)
 
     def _get_byte_used_from_model(self) -> int:
         """
         Use the model params and buffers to calculate the size of tensors
-        allocated on device, deduplicating shared/overlapping backing storages
+        allocated on device, deduplicating shared backing storages
         (e.g. target/drafter aliased ``embed_tokens`` and ``lm_head`` under
-        ``VLLM_NEURON_DRAFT_ALIAS_BEFORE_LOAD=1``).
+        ``VLLM_NEURON_DRAFT_ALIAS_BEFORE_LOAD=1``) without undercounting
+        non-contiguous/strided views.
         """
         modules = [self.model_runner.model]
         if self.model_runner.drafter is not None:
             modules.append(self.model_runner.drafter.model)
 
-        spans_by_storage: dict[tuple, list[tuple[int, int]]] = {}
+        bytes_by_storage: dict[tuple, int] = {}
         for module in modules:
             for tensor in (*module.parameters(), *module.buffers()):
-                entry = self._tensor_storage_span(tensor)
+                entry = self._tensor_storage_bytes(tensor)
                 if entry is None:
                     continue
-                key, start, end = entry
-                spans_by_storage.setdefault(key, []).append((start, end))
+                key, sbytes = entry
+                prev = bytes_by_storage.get(key, 0)
+                if sbytes > prev:
+                    bytes_by_storage[key] = sbytes
 
-        total_bytes = 0
-        for spans in spans_by_storage.values():
-            if len(spans) == 1:
-                total_bytes += spans[0][1] - spans[0][0]
-                continue
-            spans.sort()
-            cur_start, cur_end = spans[0]
-            for start, end in spans[1:]:
-                if start <= cur_end:
-                    if end > cur_end:
-                        cur_end = end
-                else:
-                    total_bytes += cur_end - cur_start
-                    cur_start, cur_end = start, end
-            total_bytes += cur_end - cur_start
-        return total_bytes
+        return sum(bytes_by_storage.values())
 
     def _get_encoder_cache_bytes(self) -> int:
         """Return the HBM bytes of the on-device encoder cache, or 0.

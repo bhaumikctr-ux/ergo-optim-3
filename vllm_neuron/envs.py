@@ -13,6 +13,7 @@ All environment variables are:
 import functools
 import glob
 import logging
+import math
 import os
 import subprocess
 import sys
@@ -375,10 +376,25 @@ def _optional_perf_float_default(name: str, default: float) -> float:
     if not raw:
         return default
     try:
-        return float(raw)
+        val = float(raw)
     except ValueError:
         logger.warning("%s=%r is not a number, so %s is kept.", name, raw, default)
         return default
+    if not math.isfinite(val):
+        logger.warning("%s=%r is not finite, so %s is kept.", name, raw, default)
+        return default
+    return val
+
+
+def _optional_int_or_none(name: str) -> int | None:
+    raw = (os.getenv(name) or "").strip()
+    if not raw:
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        logger.warning("%s=%r is not an integer, so it is ignored.", name, raw)
+        return None
 
 
 def optional_perf_int(name: str) -> int:
@@ -517,10 +533,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_NEURON_LORA_LOCAL_CACHE_MAX_GB": lambda: float(
         os.getenv("VLLM_NEURON_LORA_LOCAL_CACHE_MAX_GB", "16")
     ),
-    "VLLM_NEURON_DSPARK_WINDOW": lambda: (
-        int(os.environ["VLLM_NEURON_DSPARK_WINDOW"].strip())
-        if os.getenv("VLLM_NEURON_DSPARK_WINDOW", "").strip() != ""
-        else None
+    "VLLM_NEURON_DSPARK_WINDOW": lambda: _optional_int_or_none(
+        "VLLM_NEURON_DSPARK_WINDOW"
     ),
     "VLLM_NEURON_DSPARK_RING_KERNEL": lambda: _optional_perf_flag_int(
         "VLLM_NEURON_DSPARK_RING_KERNEL"
@@ -641,25 +655,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Worker-side per-step host trace (path prefix); unset (or empty) is off.
     "VLLM_NEURON_HOST_TRACE": lambda: os.getenv("VLLM_NEURON_HOST_TRACE") or None,
     # Cached arrays for re-adding an evicted request to the persistent batch; 0 is stock.
-    "VLLM_NEURON_INPUT_BATCH_CACHE": lambda: os.getenv(
-        "VLLM_NEURON_INPUT_BATCH_CACHE", "0"
-    ).strip()
-    not in ("0", "false", "False", ""),
+    "VLLM_NEURON_INPUT_BATCH_CACHE": lambda: optional_perf_bool(
+        "VLLM_NEURON_INPUT_BATCH_CACHE", False
+    ),
     # Whole block table of a sliding-window group only for a step that reads it; 0 uploads each change.
-    "VLLM_NEURON_SWA_TABLE_ON_DEMAND": lambda: os.getenv(
-        "VLLM_NEURON_SWA_TABLE_ON_DEMAND", "0"
-    ).strip()
-    not in ("0", "false", "False", ""),
+    "VLLM_NEURON_SWA_TABLE_ON_DEMAND": lambda: optional_perf_bool(
+        "VLLM_NEURON_SWA_TABLE_ON_DEMAND", False
+    ),
     # Reuse of the device tensors that did not change in verify-step preparation; 0 rebuilds.
-    "VLLM_NEURON_SPEC_PREP_CACHE": lambda: os.getenv(
-        "VLLM_NEURON_SPEC_PREP_CACHE", "0"
-    ).strip()
-    not in ("0", "false", "False", ""),
+    "VLLM_NEURON_SPEC_PREP_CACHE": lambda: optional_perf_bool(
+        "VLLM_NEURON_SPEC_PREP_CACHE", False
+    ),
     # Output tail, not the whole token list, in the cached-request data; 0 is stock.
-    "VLLM_NEURON_TAIL_TOKEN_IDS": lambda: os.getenv(
-        "VLLM_NEURON_TAIL_TOKEN_IDS", "0"
-    ).strip()
-    not in ("0", "false", "False", ""),
+    "VLLM_NEURON_TAIL_TOKEN_IDS": lambda: optional_perf_bool(
+        "VLLM_NEURON_TAIL_TOKEN_IDS", False
+    ),
     # Extra prefill row buckets, comma separated; unset or empty adds none.
     "VLLM_NEURON_PREFILL_TAIL_BUCKETS": lambda: (
         os.getenv("VLLM_NEURON_PREFILL_TAIL_BUCKETS", "").strip() or None
@@ -674,10 +684,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     .lower()
     in ("1", "true", "yes", "on"),
     # The draft takes the target's embedding and LM head before its own weights load; 0 is stock.
-    "VLLM_NEURON_DRAFT_ALIAS_BEFORE_LOAD": lambda: os.getenv(
-        "VLLM_NEURON_DRAFT_ALIAS_BEFORE_LOAD", "0"
-    ).strip()
-    not in ("0", "false", "False", ""),
+    "VLLM_NEURON_DRAFT_ALIAS_BEFORE_LOAD": lambda: optional_perf_bool(
+        "VLLM_NEURON_DRAFT_ALIAS_BEFORE_LOAD", False
+    ),
     # Opt-in async offload store coalescing & flush-priority reap; strict bool parse (default False).
     "VLLM_NEURON_OFFLOAD_STORE_COALESCE": lambda: bool(
         _optional_perf_flag_int("VLLM_NEURON_OFFLOAD_STORE_COALESCE")

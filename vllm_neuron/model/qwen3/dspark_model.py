@@ -359,14 +359,25 @@ class DSparkQwen3Model(DFlashQwen3Model):
         host[slot] = RING_EMPTY
         self._write_ring_pos_from_host(host)
 
-    def _write_ring_pos_from_host(self, host: torch.Tensor) -> None:
+    def _write_ring_pos_from_host(
+        self, host: torch.Tensor, *, allow_replace: bool = True
+    ) -> bool:
         try:
             self.ring_pos.copy_(host)
+            return True
         except RuntimeError as e:
             if not self._ring_copy_failed:
-                logger.warning("DSpark: ring_pos.copy_ refused (%s); the cleared ring replaces the buffer", e)
+                logger.warning(
+                    "DSpark: ring_pos.copy_ refused (%s)%s",
+                    e,
+                    "; the cleared ring replaces the buffer"
+                    if allow_replace
+                    else "; keeping NEFF-bound ring_pos intact",
+                )
                 self._ring_copy_failed = True
-            self.ring_pos = host.to(self.ring_pos.device)
+            if allow_replace:
+                self.ring_pos = host.to(self.ring_pos.device)
+            return False
 
     def _local_slot_if_owned(self, slot: int) -> int | None:
         """Return this rank's local slot index for ``slot``, or None if another KV replica owns it."""
@@ -456,7 +467,9 @@ class DSparkQwen3Model(DFlashQwen3Model):
         host_pos = self.ring_pos.detach().to("cpu", copy=True)
         keep = (pos_host >= 0) & (pos_host < int(keep_before_pos))
         host_pos[local] = torch.where(keep, pos_host, torch.full_like(pos_host, RING_EMPTY))
-        self._write_ring_pos_from_host(host_pos)
+        if not self._write_ring_pos_from_host(host_pos, allow_replace=False):
+            self.free_slot(slot)
+            return False
         return True
 
     def _ring_write(self, layer: int, slots, positions, k, v) -> None:

@@ -187,9 +187,14 @@ def _kv_cache_sizing(vllm_config: "VllmConfig") -> dict[str, Any]:
         # The split pool gives the sliding layers a block count of their own. The
         # keys are added only when it is on, so every key of a run without it stays.
         sizing["kv_split_sliding_blocks"] = envs.VLLM_NEURON_KV_SPLIT_SLIDING_BLOCKS
-    if envs.VLLM_NEURON_DRAFT_ALIAS_BEFORE_LOAD:
+    spec = getattr(vllm_config, "speculative_config", None)
+    if envs.VLLM_NEURON_DRAFT_ALIAS_BEFORE_LOAD and getattr(spec, "method", None) in (
+        "dflash",
+        "dspark",
+    ):
         # Deduplicated draft/target embed_tokens + lm_head reclaim HBM before KV sizing,
-        # changing static KV dim-0; keyed only when enabled so default fingerprints stay intact.
+        # changing static KV dim-0; keyed only when enabled with DFlash/DSpark so non-spec
+        # and default fingerprints stay intact.
         sizing["draft_alias_before_load"] = True
     return sizing
 
@@ -428,7 +433,14 @@ def build_fingerprint_inputs(
         switches["DSPARK_NUM_SPECULATIVE_TOKENS"] = str(spec.num_speculative_tokens)
     if os.environ.get("VLLM_NEURON_DSPARK_ROWS", "").strip() and getattr(spec, "method", None) == "dspark":
         # The verify and drafter graphs take the listed row counts (and K as configured): other graphs, listed while on.
-        switches["VLLM_NEURON_DSPARK_ROWS"] = os.environ["VLLM_NEURON_DSPARK_ROWS"].replace(" ", "")
+        raw_rows = os.environ["VLLM_NEURON_DSPARK_ROWS"]
+        try:
+            from vllm_neuron.vllm.spec_decode.dspark_rows import parse_rows
+
+            canon_rows = ",".join(str(x) for x in parse_rows(raw_rows))
+        except ValueError:
+            canon_rows = "".join(raw_rows.split())
+        switches["VLLM_NEURON_DSPARK_ROWS"] = canon_rows
         switches["DSPARK_NUM_SPECULATIVE_TOKENS"] = str(spec.num_speculative_tokens)
     for name in (
         "VLLM_NEURON_DSPARK_ROWS_SHARE_PAD",
@@ -440,8 +452,9 @@ def build_fingerprint_inputs(
     ):
         if _env_truthy(name) and getattr(spec, "method", None) == "dspark":
             switches[name] = "1"
-    if os.environ.get("VLLM_NEURON_DSPARK_WINDOW", "").strip() and getattr(spec, "method", None) == "dspark":
-        switches["VLLM_NEURON_DSPARK_WINDOW"] = os.environ["VLLM_NEURON_DSPARK_WINDOW"].strip()
+    dspark_window = envs.VLLM_NEURON_DSPARK_WINDOW
+    if dspark_window is not None and getattr(spec, "method", None) == "dspark":
+        switches["VLLM_NEURON_DSPARK_WINDOW"] = str(dspark_window)
     ring_extra = envs.optional_perf_int("VLLM_NEURON_DSPARK_RING_EXTRA_SLOTS")
     if ring_extra > 0 and getattr(spec, "method", None) == "dspark":
         switches["VLLM_NEURON_DSPARK_RING_EXTRA_SLOTS"] = str(ring_extra)

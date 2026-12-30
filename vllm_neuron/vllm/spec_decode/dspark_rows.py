@@ -23,6 +23,7 @@ request's drafts with :func:`plan_step` or :func:`plan_step_confidence`; the run
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass
 from typing import Mapping, Sequence
@@ -35,18 +36,32 @@ MAX_ROWS = 128
 
 ENV = "VLLM_NEURON_DSPARK_ROWS"
 _TRUTHY = ("1", "true", "yes", "on")
+_FALSY = ("0", "false", "no", "off")
+
+
+def _env_flag_enabled(env: Mapping[str, str], name: str) -> bool:
+    """Match ``envs._optional_perf_flag_int`` and ``inductor_cache._env_truthy`` exactly."""
+    raw = str(env.get(name, "0")).strip().lower()
+    if not raw or raw in _FALSY:
+        return False
+    if raw in _TRUTHY:
+        return True
+    try:
+        return int(raw) != 0
+    except ValueError:
+        return False
 
 
 def is_share_pad_enabled(environ=None) -> bool:
     """Whether ``VLLM_NEURON_DSPARK_ROWS_SHARE_PAD=1`` is enabled (default off)."""
     env = os.environ if environ is None else environ
-    return str(env.get("VLLM_NEURON_DSPARK_ROWS_SHARE_PAD", "0")).strip().lower() in _TRUTHY
+    return _env_flag_enabled(env, "VLLM_NEURON_DSPARK_ROWS_SHARE_PAD")
 
 
 def is_confidence_adaptive_enabled(environ=None) -> bool:
     """Whether ``VLLM_NEURON_DSPARK_CONFIDENCE_ADAPTIVE=1`` is enabled (default off)."""
     env = os.environ if environ is None else environ
-    return str(env.get("VLLM_NEURON_DSPARK_CONFIDENCE_ADAPTIVE", "0")).strip().lower() in _TRUTHY
+    return _env_flag_enabled(env, "VLLM_NEURON_DSPARK_CONFIDENCE_ADAPTIVE")
 
 
 def confidence_min_prob(environ=None) -> float:
@@ -56,6 +71,8 @@ def confidence_min_prob(environ=None) -> float:
     try:
         val = float(raw) if raw else 0.15
     except ValueError:
+        val = 0.15
+    if not math.isfinite(val):
         val = 0.15
     return min(0.99, max(0.0, val))
 

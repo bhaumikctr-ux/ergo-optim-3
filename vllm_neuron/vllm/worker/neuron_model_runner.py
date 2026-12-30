@@ -1506,7 +1506,7 @@ class NeuronModelRunner(
                 )
                 if isinstance(self.drafter, DSparkProposer) and self.use_async_scheduling:
                     self.drafter.set_async_drain_fn(
-                        self._drain_async_output_before_kv_copy
+                        self._drain_async_for_dspark_ring
                     )
             else:
                 raise ValueError(
@@ -3209,14 +3209,21 @@ class NeuronModelRunner(
         The SamplingMetadata is updated and copied to the GPU if there is a
         new/resumed/paused/finished request in the batch.
         """
+        # Release finished/preempted requests from DSpark BEFORE recording new
+        # requests so an abort + resubmit reusing the same req_id never indexes
+        # the old request's HBM ring slot under the new prompt's hashes or wipes
+        # the new request's tracking metadata.
         if isinstance(self.drafter, DSparkProposer):
-            self.drafter.note_step_requests(scheduler_output, self.requests)
+            self.drafter.release_for_step(scheduler_output)
         # Remove finished requests from the cached states.
         for req_id in scheduler_output.finished_req_ids:
             self.requests.pop(req_id, None)
             self.num_prompt_logprobs.pop(req_id, None)
+            self._async_spec_transition_full_draft_cache.pop(req_id, None)
+        for req_id in scheduler_output.scheduled_cached_reqs.resumed_req_ids:
+            self._async_spec_transition_full_draft_cache.pop(req_id, None)
         if isinstance(self.drafter, DSparkProposer):
-            self.drafter.release_for_step(scheduler_output)
+            self.drafter.note_step_requests(scheduler_output, self.requests)
         # Remove the finished requests from the persistent batch.
         # NOTE(woosuk): There could be an edge case where finished_req_ids and
         # scheduled_req_ids overlap. This happens when a request is aborted and
@@ -5932,12 +5939,17 @@ class NeuronModelRunner(
             rotary_position_ids,
         )
 
-    def _validate_token_ids(self, input_ids: torch.Tensor) -> None:
+    def _validate_token_ids(
+        self, input_ids: torch.Tensor, *, allow_minus_one: bool | None = None
+    ) -> None:
         """
         Validate that all token IDs are within the vocabulary range.
 
         Args:
             input_ids: Input token IDs tensor
+            allow_minus_one: Override whether -1 placeholders are allowed.
+                Pass ``False`` on post-substitution CPU paths (e.g. transition
+                swap/fill) whose tensors feed directly into the embedding table.
 
         Raises:
             ValueError: If any token ID is outside the valid range [0, vocab_size).
@@ -5947,10 +5959,11 @@ class NeuronModelRunner(
         """
         max_id = input_ids.max().item()
         min_id = input_ids.min().item()
-        # Allow -1 placeholders for async spec decode.
-        allow_minus_one = (
-            self.use_async_scheduling and self.speculative_config is not None
-        )
+        # Allow -1 placeholders for async spec decode unless caller requires strict [0, vocab).
+        if allow_minus_one is None:
+            allow_minus_one = (
+                self.use_async_scheduling and self.speculative_config is not None
+            )
         min_valid = -1 if allow_minus_one else 0
         if max_id >= self.vocab_size or min_id < min_valid:
             invalid_mask = (input_ids >= self.vocab_size) | (input_ids < min_valid)
@@ -7981,6 +7994,30 @@ class NeuronModelRunner(
         if async_output is not None:
             async_output.get_output()
 
+    def _drain_async_for_dspark_ring(self) -> None:
+        """Drain both the in-flight target output AND the in-flight DSpark draft NEFF.
+
+        ``_drain_async_output_before_kv_copy`` only awaits the previous target NEFF's
+        ``sampled_token_ids`` (and ``_draft_confidences`` when confidence-adaptive is on).
+        When a composition change occurs and ``CONFIDENCE_ADAPTIVE=0`` (or no confidence
+        head is loaded), the previous step's Draft NEFF — which reads/writes ``k_ring``,
+        ``v_ring``, and ``ring_pos`` — can still be in-flight even after target
+        materialization. Sync ``futures_draft_token_ids`` once per future before any
+        eager host D2H/H2D ring copy (``free_slot`` / ``truncate_slot`` / ``snapshot`` /
+        ``restore``).
+        """
+        if not self.use_async_scheduling:
+            return
+        self._drain_async_output_before_kv_copy()
+        draft_fut = self.async_execution_buffer.get("futures_draft_token_ids")
+        if (
+            isinstance(draft_fut, torch.Tensor)
+            and draft_fut.device.type != "cpu"
+            and draft_fut is not getattr(self, "_last_drained_draft_future", None)
+        ):
+            draft_fut.cpu()
+            self._last_drained_draft_future = draft_fut
+
     def _register_kv_connector_hooks(self) -> None:
         neuron_offloading_connector.register_async_output_drain(
             get_kv_transfer_group(), self._drain_async_output_before_kv_copy
@@ -8236,7 +8273,11 @@ class NeuronModelRunner(
                     else None
                 )
                 composition_changed = (
-                    prev_req_ids is None or curr_req_ids != prev_req_ids
+                    prev_req_ids is None
+                    or curr_req_ids != prev_req_ids
+                    or bool(scheduler_output.scheduled_new_reqs)
+                    or bool(scheduler_output.scheduled_cached_reqs.resumed_req_ids)
+                    or bool(curr_req_ids.intersection(scheduler_output.finished_req_ids))
                 )
                 # Detect spec→non-spec transition: previous step had spec
                 # decode (prev future is [bs, num_spec+1]), current step is
@@ -8646,10 +8687,9 @@ class NeuronModelRunner(
             )
 
         # Store the last-accepted token from the rejection sampler (spec
-        # decode only) so the next step's transition handler can use it
-        # directly as input_ids without slicing or stride manipulation on
-        # the [bs, num_spec+1] rejection output tensor.
-        if self.use_async_scheduling and last_accepted_token is not None:
+        # decode only), clearing to None on non-spec/prefill steps so stale
+        # device tensors are never pinned or reused across transitions.
+        if self.use_async_scheduling:
             self.async_execution_buffer["futures_last_accepted_token"] = (
                 last_accepted_token
             )
@@ -9321,6 +9361,12 @@ class NeuronModelRunner(
             self._batch_composition_changed
             and getattr(self, "_transition_bonus_tensor", None) is not None
         ):
+            if not self._is_decode():
+                # Never overwrite a prefill prompt with a previous decode's bonus token
+                # (e.g. if a same-req_id request resumed/re-prefilled after a spec step).
+                self._transition_bonus_tensor = None
+                self._sync_fallback_steps += 1
+                return input_ids
             bonus_tensor = _reinterpret_uint32_as_int32(
                 self._transition_bonus_tensor, input_ids.dtype
             )
@@ -9335,6 +9381,8 @@ class NeuronModelRunner(
                 n_copy = min(bonus_cpu.shape[0], padded.shape[0])
                 if n_copy > 0:
                     padded[:n_copy] = bonus_cpu[:n_copy].to(dtype=input_ids.dtype)
+                if getattr(self, "vocab_size", None):
+                    self._validate_token_ids(padded, allow_minus_one=False)
                 bonus_tensor = padded.to(device=bonus_tensor.device)
             self._sync_fallback_steps += 1
             return bonus_tensor
@@ -10029,16 +10077,19 @@ class NeuronModelRunner(
                 )
                 consumed_req_ids.append(req_id)
             else:
-                if full_row is not None and full_row.numel() >= 1:
-                    filled_input_ids[row_offset] = full_row[0].cpu().to(
-                        dtype=filled_input_ids.dtype
-                    )
-                    consumed_req_ids.append(req_id)
-                elif self._is_decode_row(req_i) and req_id in prev_token_by_req:
-                    filled_input_ids[row_offset] = prev_token_by_req[req_id]
+                if self._is_decode_row(req_i):
+                    if full_row is not None and full_row.numel() >= 1:
+                        filled_input_ids[row_offset] = full_row[0].cpu().to(
+                            dtype=filled_input_ids.dtype
+                        )
+                        consumed_req_ids.append(req_id)
+                    elif req_id in prev_token_by_req:
+                        filled_input_ids[row_offset] = prev_token_by_req[req_id]
             row_offset += 1 + n_draft
             draft_offset += n_draft
 
+        if getattr(self, "vocab_size", None):
+            self._validate_token_ids(filled_input_ids, allow_minus_one=False)
         filled_input_ids = filled_input_ids.to(device=target_device)
         spec_decode_metadata.draft_token_ids = filled_draft_token_ids.to(
             device=target_device
@@ -11656,6 +11707,7 @@ class NeuronModelRunner(
                 if isinstance(self._draft_token_ids, torch.Tensor)
                 else None
             )
+            self._last_drained_draft_future = None
             # Drafts-only tensor (no bonus column) for the next step's
             # rejection sampler input. See ``_propose_draft_token_ids``.
             self.async_execution_buffer["futures_drafts_only"] = getattr(

@@ -553,7 +553,7 @@ class DFlashProposer:
             # Still on meta: the draft shares the target's embedding and LM head now,
             # so the load skips them and the placeholders (one vocabulary-sized table
             # each, per rank) are never allocated. The later alias is then a no-op.
-            self.model.alias_target_head(target_model)
+            self.model.alias_target_head(getattr(target_model, "_orig_mod", target_model))
             self._target_weights_aliased = True
 
         load_start = time.perf_counter()
@@ -589,7 +589,7 @@ class DFlashProposer:
                 # Mirror the live aliasing on meta tensors so CPU-compile KV budget
                 # accounting deduplicates the same shared embed_tokens / lm_head storages
                 # as live Trn2 execution and sizes identical KV block counts.
-                self.model.alias_target_head(target_model)
+                self.model.alias_target_head(getattr(target_model, "_orig_mod", target_model))
                 self._target_weights_aliased = True
 
         self._weight_load_intervals = [(load_start, time.perf_counter())]
@@ -656,7 +656,7 @@ class DFlashProposer:
             "DFlash requires the loaded target model to alias embed_tokens and "
             "lm_head because the draft checkpoint does not ship them."
         )
-        base.alias_target_head(target_model)
+        base.alias_target_head(getattr(target_model, "_orig_mod", target_model))
         self._target_weights_aliased = True
         logger.info("Prepared fused DFlash model forward with target head")
 

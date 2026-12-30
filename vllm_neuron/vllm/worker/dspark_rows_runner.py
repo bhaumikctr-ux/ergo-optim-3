@@ -66,13 +66,13 @@ class DSparkRowsRunnerMixin:
         """Whether plain 0-draft decode for ``batch_size`` reuses a verify row graph instead of a no-spec NEFF.
 
         Active only when ``VLLM_NEURON_DSPARK_ROWS_SKIP_NO_SPEC=1`` and ``batch_size`` has at least one
-        warmed verify row graph (plain-only buckets with ``batch_size >= max(rows)`` always keep their
+        warmed verify row graph (including ``batch_size == max(rows)`` when ``SHARE_PAD=1`` produces a
+        reachable ``(batch_size, batch_size)`` graph; buckets with no warmed row graphs always keep their
         no-spec NEFF).
         """
         return (
             bool(envs.VLLM_NEURON_DSPARK_ROWS_SKIP_NO_SPEC)
             and bool(self._rows_graphs_cfg())
-            and not self._rows_plain_only(batch_size)
             and bool(self._rows_graphs_for_bucket(batch_size))
         )
 
@@ -500,7 +500,7 @@ class DSparkRowsRunnerMixin:
         holds a draft (see ``_rows_plain_only``); the target's plain graph is the no-spec graph every spec server has.
         """
         out = [RowsVariant(rows, rows, True) for rows in self._rows_graphs_for_bucket(batch_size)]
-        if self._rows_plain_only(batch_size):
+        if self._rows_plain_only(batch_size) and not self._rows_skip_no_spec_for(batch_size):
             out.append(RowsVariant(None, batch_size, False))
         return out
 
