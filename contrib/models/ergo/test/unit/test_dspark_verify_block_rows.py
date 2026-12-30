@@ -134,7 +134,7 @@ def test_runner_block_tensors_default_off_and_cached_distinct_per_group(monkeypa
     monkeypatch.setenv("VLLM_NEURON_ERGO_VERIFY_BLOCK_ROWS", "1")
     import vllm_neuron.envs as envs
 
-    monkeypatch.setattr(envs, "VLLM_NEURON_SPEC_PREP_CACHE", True)
+    monkeypatch.setenv("VLLM_NEURON_SPEC_PREP_CACHE", "1")
     g0 = runner._rows_block_tensors_for(64, torch.device("cpu"), group_id=0)
     g0_again = runner._rows_block_tensors_for(64, torch.device("cpu"), group_id=0)
     g1 = runner._rows_block_tensors_for(64, torch.device("cpu"), group_id=1)

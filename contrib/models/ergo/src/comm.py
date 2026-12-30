@@ -39,14 +39,32 @@ def clear_hierarchical_ar_cache() -> None:
     _HIER_AR_GROUPS.clear()
 
 
-def get_hierarchical_ar_groups(tp_group, intra_size: int = 4):
-    """Return Trn2-LNC=2-legal 2-level hierarchical AR subgroups:
-    * ``intra_group``: stride 1 (``[[0,1,2,3], [4,5,6,7], ...]``)
-    * ``inter_group``: stride 4 (``[[0,4,8,...], [1,5,9,...], ...]``)
+def resolve_hierarchical_intra_size() -> int:
+    """Return the Trn2-legal intra-chip stride-1 group size for the current LNC config.
 
-    Both strides ``{1, 4}`` are strictly legal on Trn2 LNC=2. Returns ``(None, None)``
+    Trn2 LNC=2 has 4 logical cores per chip (legal strides 1, 4, 16 -> intra_size=4).
+    Trn2 LNC=1 has 8 logical cores per chip (stride 4 is refused; legal strides 1, 8, 32 -> intra_size=8).
+    """
+    try:
+        from vllm_neuron.utils.hardware_config import get_logical_nc_config
+
+        lnc = int(get_logical_nc_config())
+    except Exception:
+        lnc = 2
+    return 8 if lnc == 1 else 4
+
+
+def get_hierarchical_ar_groups(tp_group, intra_size: int | None = None):
+    """Return Trn2-legal 2-level hierarchical AR subgroups:
+    * ``intra_group``: stride 1 (size ``intra_size``: 4 at LNC=2, 8 at LNC=1)
+    * ``inter_group``: stride ``intra_size``
+
+    Builds global rank tables across ALL DP/PP TP replicas when ``global_world_size > W``
+    so ``dist.new_group()`` never deadlocks under DP > 1. Returns ``(None, None)``
     when ``world_size <= intra_size`` or not divisible by ``intra_size``.
     """
+    if intra_size is None:
+        intra_size = resolve_hierarchical_intra_size()
     W = tp_group.world_size
     if W <= intra_size or W % intra_size != 0:
         return None, None
@@ -67,8 +85,32 @@ def get_hierarchical_ar_groups(tp_group, intra_size: int = 4):
     from vllm_neuron.parallel.neuron_parallel_state import init_model_parallel_group
 
     ranks = list(tp_group.ranks)
-    intra_ranks = [ranks[i : i + intra_size] for i in range(0, W, intra_size)]
-    inter_ranks = [ranks[off::intra_size] for off in range(intra_size)]
+    # Build global group tables across all TP replicas so DP > 1 / PP > 1 invokes
+    # dist.new_group() in identical order on every rank in the world.
+    global_world_size = W
+    try:
+        from vllm.distributed.parallel_state import get_world_group
+
+        wg = get_world_group()
+        if wg is not None and int(wg.world_size) >= W and int(wg.world_size) % W == 0:
+            global_world_size = int(wg.world_size)
+    except Exception:
+        global_world_size = W
+
+    if global_world_size > W:
+        num_tp_groups = global_world_size // W
+        intra_ranks = []
+        inter_ranks = []
+        for g in range(num_tp_groups):
+            base = g * W
+            tp_r = [base + i for i in range(W)]
+            intra_ranks.extend(
+                tp_r[i : i + intra_size] for i in range(0, W, intra_size)
+            )
+            inter_ranks.extend(tp_r[off::intra_size] for off in range(intra_size))
+    else:
+        intra_ranks = [ranks[i : i + intra_size] for i in range(0, W, intra_size)]
+        inter_ranks = [ranks[off::intra_size] for off in range(intra_size)]
     local_rank = getattr(tp_group, "local_rank", tp_group.rank_in_group)
     backend = envs.get_dist_backend()
     intra_g = init_model_parallel_group(
@@ -89,9 +131,13 @@ def get_hierarchical_ar_groups(tp_group, intra_size: int = 4):
     return intra_g, inter_g
 
 
-def hierarchical_all_reduce(tp_group, tensor: torch.Tensor, intra_size: int = 4) -> torch.Tensor:
+def hierarchical_all_reduce(
+    tp_group, tensor: torch.Tensor, intra_size: int | None = None
+) -> torch.Tensor:
     """All-reduce ``tensor`` over ``tp_group``, using pre-initialized 2-level
-    ``[stride-1 x stride-4]`` hierarchical AR when ``VLLM_NEURON_ERGO_HIERARCHICAL_AR=1``."""
+    hierarchical AR when ``VLLM_NEURON_ERGO_HIERARCHICAL_AR=1``."""
+    if intra_size is None:
+        intra_size = resolve_hierarchical_intra_size()
     W = getattr(tp_group, "world_size", 1)
     if (
         hierarchical_ar_enabled()

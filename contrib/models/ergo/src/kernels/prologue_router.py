@@ -133,16 +133,10 @@ def ergo_prologue_router_kernel(
         )
         if s == 0:
             nisa.tensor_tensor(dst=logits_sb, data1=logits_sb, data2=peer_logits, op=nl.add)
-            exp_neg = nl.ndarray((T, E), dtype=nl.float32, buffer=nl.sbuf)
-            nisa.activation(dst=exp_neg, op=nl.exp, data=logits_sb, scale=-1.0)
-            nisa.tensor_scalar(dst=exp_neg, data=exp_neg, op0=nl.add, operand0=1.0)
-            nisa.activation(dst=logits_sb, op=nl.reciprocal, data=exp_neg)
+            nisa.activation(dst=logits_sb, op=nl.sigmoid, data=logits_sb)
             nisa.dma_copy(dst=scores_out, src=logits_sb)
     else:
-        exp_neg = nl.ndarray((T, E), dtype=nl.float32, buffer=nl.sbuf)
-        nisa.activation(dst=exp_neg, op=nl.exp, data=logits_sb, scale=-1.0)
-        nisa.tensor_scalar(dst=exp_neg, data=exp_neg, op0=nl.add, operand0=1.0)
-        nisa.activation(dst=logits_sb, op=nl.reciprocal, data=exp_neg)
+        nisa.activation(dst=logits_sb, op=nl.sigmoid, data=logits_sb)
         nisa.dma_copy(dst=scores_out, src=logits_sb)
 
     return h_mid_out, x_ffn_out, scores_out

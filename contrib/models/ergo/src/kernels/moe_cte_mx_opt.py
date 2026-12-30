@@ -113,15 +113,16 @@ def cte_opt_sbuf_bytes(
         (max_nb + 1) * Ih,
     )
     scale_w = max(Ih, max_hc)
+    ep_w = min(1024, Hh)
     y_part_w = max(
+        ep_w,
         hc128 // 2,
         0 if b256_in_pool else (hc256 if use_b256 else 0),
         hc512 if use_b512 else 0,
     )
-    ep_w = min(1024, Hh)
     g_row_w = max(ep_w, hc128 // 2)
 
-    return (
+    loop_bytes = (
         4 * fp32_pool_w                 # fp32_pool (w_nz / hpre / y_owned [+ B256 y_part/recv])
         + 2 * bf16_pool_w               # bf16_pool (block_x / block_x_half / hT + h_tmp)
         + scale_w + 2 * scale_w         # s8 (u8) + sp (bf16), shared su/sd
@@ -133,6 +134,9 @@ def cte_opt_sbuf_bytes(
         + 2 * P                         # shared identity matrix
         + 4 * (max_nb * 3 + 20)         # tok_idx, aff, ss, worklist scalars
     )
+    # Prologue 2 holds pos_nz (P, T + 1) int32 alongside fp32_pool before the loop starts.
+    prologue_bytes = 4 * fp32_pool_w + 4 * (T + 1) + 4 * (max_nb * 3 + 20)
+    return max(loop_bytes, prologue_bytes)
 
 
 def _broadcast(src, dst):
@@ -323,12 +327,13 @@ def ergo_moe_cte_mx_opt_kernel(
         (max_nb + 1) * Ih,
     )
     scale_w = max(Ih, max_hc)
+    ep_w = min(1024, Hh)
     y_part_w = max(
+        ep_w,
         hc128 // 2,
         0 if b256_in_pool else (hc256 if use_b256 else 0),
         hc512 if use_b512 else 0,
     )
-    ep_w = min(1024, Hh)
     g_row_w = max(ep_w, hc128 // 2)
 
     fp32_pool = nl.ndarray((P, fp32_pool_w), dtype=nl.float32, buffer=nl.sbuf)

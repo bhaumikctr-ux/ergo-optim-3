@@ -469,11 +469,12 @@ class ErgoDecoderLayer(nn.Module):
                     self.input_layernorm.eps,
                     self.dtype == torch.bfloat16,
                 )
+                x = x[0] if isinstance(x, (tuple, list)) else x
                 if self.dtype != torch.bfloat16:
                     x = x.to(self.dtype)
             x = self.self_attn(x, positions, position_embeddings, attn_metadata, is_decode)
             if self.attn_only:
-                return wrap_nki(ergo_post_norm_gate_kernel)[lnc](
+                out = wrap_nki(ergo_post_norm_gate_kernel)[lnc](
                     x,
                     residual,
                     self.post_attention_layernorm.weight.unsqueeze(0),
@@ -481,6 +482,7 @@ class ErgoDecoderLayer(nn.Module):
                     self.attention_residual_gate.residual.unsqueeze(0),
                     self.post_attention_layernorm.eps,
                 )
+                return out[0] if isinstance(out, (tuple, list)) else out
             routing = None
             if use_k1:
                 from .kernels.prologue_router import ergo_prologue_router_kernel, pack_router_scores
@@ -517,6 +519,9 @@ class ErgoDecoderLayer(nn.Module):
                     self.attention_residual_gate.residual.unsqueeze(0),
                     self.post_attention_layernorm.eps,
                 )
+                hidden_states = (
+                    hidden_states[0] if isinstance(hidden_states, (tuple, list)) else hidden_states
+                )
                 x = self.pre_feedforward_layernorm(hidden_states).to(self.dtype)
             residual = hidden_states
             if use_k1b:
@@ -535,7 +540,7 @@ class ErgoDecoderLayer(nn.Module):
                     self.post_feedforward_layernorm.eps,
                 )
             x = self._ffn(x, is_decode, token_mask, routing=routing)
-            return wrap_nki(ergo_post_norm_gate_kernel)[lnc](
+            out = wrap_nki(ergo_post_norm_gate_kernel)[lnc](
                 x,
                 residual,
                 self.post_feedforward_layernorm.weight.unsqueeze(0),
@@ -543,6 +548,7 @@ class ErgoDecoderLayer(nn.Module):
                 self.feedforward_residual_gate.residual.unsqueeze(0),
                 self.post_feedforward_layernorm.eps,
             )
+            return out[0] if isinstance(out, (tuple, list)) else out
 
         x = pre_normed_x if pre_normed_x is not None else self.input_layernorm(hidden_states).to(self.dtype)
         x = self.self_attn(x, positions, position_embeddings, attn_metadata, is_decode)
@@ -662,7 +668,7 @@ class ErgoModel(nn.Module):
         and before graph tracing (no-op when ``VLLM_NEURON_ERGO_HIERARCHICAL_AR=0``)."""
         from .comm import get_hierarchical_ar_groups, hierarchical_ar_enabled
 
-        if hierarchical_ar_enabled() and self.world_size > 4 and self.world_size % 4 == 0:
+        if hierarchical_ar_enabled():
             get_hierarchical_ar_groups(self.tp_group)
 
     def forward(self, input_ids, positions, attn_metadata, rank, is_decode, sampling_positions=None):
@@ -705,10 +711,11 @@ class ErgoModel(nn.Module):
                     pre_normed_x=pre_normed_x,
                     next_input_norm_weight=next_norm_w,
                 )
-                if isinstance(out, tuple):
+                if isinstance(out, tuple) and len(out) == 2:
                     hidden_states, pre_normed_x = out
                 else:
-                    hidden_states, pre_normed_x = out, None
+                    hidden_states = out[0] if isinstance(out, (tuple, list)) else out
+                    pre_normed_x = None
             else:
                 hidden_states = layer(
                     hidden_states, positions, position_embeddings, attn_metadata, is_decode, token_mask

@@ -1407,6 +1407,11 @@ class NeuronModelRunnerV2:
                     model = model_cls.from_configs(
                         model_config.hf_config, self.neuron_config
                     )
+            # Pre-initialize opt-in runtime process groups outside meta (e.g. Ergo
+            # VLLM_NEURON_ERGO_HIERARCHICAL_AR=1) matching V1 NeuronModelRunner.
+            initializer = getattr(model, "initialize_runtime_process_groups", None)
+            if initializer is not None:
+                initializer()
             if self._is_pooling:
                 # The V1 --convert seam: retype a generative model into a
                 # pooling model before its weights load. A dedicated pooling

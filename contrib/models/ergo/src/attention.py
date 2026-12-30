@@ -393,7 +393,10 @@ class ErgoAttention(nn.Module):
             return k, v, block_table
         flat = block_table.reshape(-1).to(torch.int64)
         ids = flat.clamp(min=0)
-        k, v = self._prefill_bf16_cache(k_cache.index_select(0, ids), v_cache.index_select(0, ids))
+        k, v = self._prefill_bf16_cache(
+            _safe_index_select_0(k_cache, ids),
+            _safe_index_select_0(v_cache, ids),
+        )
         rows = torch.arange(n, dtype=torch.int64, device=flat.device)
         table = torch.where(flat < 0, flat, rows).reshape(block_table.shape)
         return k, v, table.to(block_table.dtype)

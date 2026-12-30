@@ -727,7 +727,26 @@ class ErgoMoE(nn.Module):
         """Weight-stationary adaptive mid-T MXFP4 kernel for T = 16..256. fp32 ``[T, H]``."""
         from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
 
-        from .kernels.moe_tkg_mx_mid_t import ergo_moe_tkg_mx_mid_t_kernel
+        from .kernels.moe_tkg_mx_mid_t import (
+            SBUF_BUDGET,
+            ergo_moe_tkg_mx_mid_t_kernel,
+            mid_t_sbuf_bytes,
+        )
+
+        T, H = x.shape
+        Ih = 2 * self.up_codes.shape[3]
+        h_blk, ih_blk = H // 32, Ih // 32
+        mx4_ok = (
+            H % 2048 == 0
+            and Ih % 512 == 0
+            and Ih <= 2048
+            and (h_blk % 128 == 0 or 128 % h_blk == 0)
+            and (ih_blk % 128 == 0 or 128 % ih_blk == 0)
+        )
+        if not mx4_ok or mid_t_sbuf_bytes(T, H, Ih, comb.shape[1]) > SBUF_BUDGET:
+            if self.mxfp4_post_scale and self.mxfp4_verify_chunk_t:
+                return self._routed_tkg_mx_pm_fused(x, comb, chunk_t=self.mxfp4_verify_chunk_t)
+            return self._routed_tkg_mx_chunks(x, comb)
 
         out = wrap_nki(ergo_moe_tkg_mx_mid_t_kernel)[2](
             x=x.contiguous(),
@@ -759,6 +778,8 @@ class ErgoMoE(nn.Module):
 
             T, H = x.shape
             I = self.dn_codes.shape[1]
+            Ih = I // 2
+            h_blk, ih_blk = H // 32, Ih // 32
             # For T <= 512 (mean 16 tokens/expert at E=256, top_k=8), omit the B=512
             # loop (_body_512) to avoid ~96 static DMA descriptors x 63 MoE layers and
             # drop loop SBUF from 184.88 -> 164.85 KiB while preserving exact output.
@@ -766,6 +787,8 @@ class ErgoMoE(nn.Module):
             if (
                 H % 1024 == 0
                 and I % 1024 == 0
+                and (h_blk % 128 == 0 or 128 % h_blk == 0)
+                and (ih_blk % 128 == 0 or 128 % ih_blk == 0)
                 and cte_opt_sbuf_bytes(
                     T,
                     H,

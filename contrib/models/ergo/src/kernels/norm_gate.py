@@ -49,14 +49,16 @@ def _load_fp32_tile(src_hbm, s: int, t: int, h: int):
 def _rmsnorm_in_sbuf(x_fp32, w_bcast, eps: float):
     """Compute ``x * rsqrt(mean(x^2, -1) + eps) * w`` completely in FP32 SBUF.
 
-    Reuses the scratch ``sq`` buffer across the normalize and weight-scale steps so
-    peak live SBUF stays at 3 ``(t, H)`` FP32 tiles (96 KiB/partition at H=8192).
+    Uses fused ``activation_reduce(op=nl.square)`` and ``scalar_tensor_tensor`` so
+    there is no same-operand ``tensor_tensor(x, x)`` dual-port read and peak live
+    SBUF stays at 3 ``(t, H)`` FP32 tiles (96 KiB/partition at H=8192).
     """
     t, h = x_fp32.shape
     sq = nl.ndarray((t, h), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.tensor_tensor(dst=sq, data1=x_fp32, data2=x_fp32, op=nl.multiply)
     sum_sq = nl.ndarray((t, 1), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.tensor_reduce(dst=sum_sq, op=nl.add, data=sq, axis=1, keepdims=True)
+    nisa.activation_reduce(
+        dst=sq, op=nl.square, data=x_fp32, reduce_op=nl.add, reduce_res=sum_sq
+    )
     mean_eps = nl.ndarray((t, 1), dtype=nl.float32, buffer=nl.sbuf)
     nisa.tensor_scalar(
         dst=mean_eps,
@@ -68,9 +70,15 @@ def _rmsnorm_in_sbuf(x_fp32, w_bcast, eps: float):
     )
     inv_rms = nl.ndarray((t, 1), dtype=nl.float32, buffer=nl.sbuf)
     nisa.activation(dst=inv_rms, op=nl.rsqrt, data=mean_eps)
-    nisa.tensor_scalar(dst=sq, data=x_fp32, op0=nl.multiply, operand0=inv_rms)
     out = nl.ndarray((t, h), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.tensor_tensor(dst=out, data1=sq, data2=w_bcast, op=nl.multiply)
+    nisa.scalar_tensor_tensor(
+        dst=out,
+        data=x_fp32,
+        op0=nl.multiply,
+        operand0=inv_rms,
+        op1=nl.multiply,
+        operand1=w_bcast,
+    )
     return out
 
 
