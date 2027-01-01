@@ -259,10 +259,20 @@ def test_bcap_governor_min_seqs_and_itl_threshold_and_release():
     assert sched._decode_admission_itl_governor_blocks() is True
     assert sched.can_schedule(new_req) is False
 
-    # 4) 12 decodes with healthy pure EMA (62.5ms) but hot running P90 ITL (90ms > 80ms): MUST block!
+    # 4a) 12 decodes with healthy pure EMA (62.5ms <= 80ms) AND realized P90 ITL below
+    # full target (92ms <= 100ms): MUST NOT false-trip admission during healthy interleaving!
     sched._step_time_ema["decode"] = 0.20
     sched.running = [
         _dec_req(f"d{i}", osl=30, cur_itl_s=(0.092 if i >= 10 else 0.065), al_ema=3.2)
+        for i in range(12)
+    ]
+    assert sched._decode_admission_itl_governor_blocks() is False
+    assert sched.can_schedule(new_req) is True
+
+    # 4b) 12 decodes with healthy pure EMA (62.5ms) but realized P90 ITL breaching full
+    # target (105ms > 100ms): MUST block!
+    sched.running = [
+        _dec_req(f"d{i}", osl=30, cur_itl_s=(0.105 if i >= 10 else 0.065), al_ema=3.2)
         for i in range(12)
     ]
     assert sched._decode_admission_itl_governor_blocks() is True

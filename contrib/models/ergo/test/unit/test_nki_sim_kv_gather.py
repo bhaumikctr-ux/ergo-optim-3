@@ -514,3 +514,85 @@ def test_inductor_cache_fingerprint_opt6_switches(monkeypatch):
     assert ms["VLLM_NEURON_ERGO_FP8_PREFILL_KV_GATHER_KERNEL"] == "1"
     assert ms["VLLM_NEURON_ERGO_MXFP4_CTE_DGE"] == "hw2"
     assert ms["VLLM_NEURON_ERGO_PREFILL_FUSED_EPILOGUE"] == "1"
+
+
+def test_uint8_carrier_aot_graph_no_cache_reshape_around_kv_gather(monkeypatch):
+    """Verify AOTAutograd graph of _prefill_bf16_cache_for over uint8 KV carrier has ONLY
+    same-width uint8->float8_e4m3fn bitcasts with ZERO PyTorch reshapes or cache-sized copies
+    before entering wrap_nki(ergo_fp8_prefill_kv_gather_kernel)."""
+    from torch._dynamo.backends.common import aot_autograd
+    import libtorch_neuronx_lite.nki.nki_hop as hop
+    import vllm_neuron.utils.neuron_utils as NU
+
+    pages, bs, D, N = 32, 32, 128, 16
+    raw = torch.zeros(2 * pages * 1 * bs * D, dtype=torch.uint8)
+    views = raw.view(2, pages, 1, bs, D)
+    k_u8 = views[0].view(pages, 1, bs // 2, D, 2)
+    v_u8 = views[1]
+
+    layer = A.ErgoAttention.__new__(A.ErgoAttention)
+    torch.nn.Module.__init__(layer)
+    layer.dtype = torch.bfloat16
+    layer.k_scale_float = 1.0
+    layer.v_scale_float = 1.0
+    layer.num_heads_per_rank = 1
+    layer.num_kv_heads_per_rank = 1
+    layer.dcp_size = 8
+    layer._kv_view = (torch.float8_e4m3fn, True)
+    layer.k_cache = k_u8
+    layer.v_cache = v_u8
+    layer.fp8_packed = True
+
+    def _stub_call(K_cache, V_cache, block_ids, n_live_blocks, inv_k_scale, inv_v_scale):
+        assert K_cache.dtype == torch.float8_e4m3fn and K_cache.dim() == 5
+        assert V_cache.dtype == torch.float8_e4m3fn and V_cache.dim() == 4
+        out_k = K_cache.new_zeros((block_ids.shape[0], 1, bs, D), dtype=torch.bfloat16)
+        out_v = V_cache.new_zeros((block_ids.shape[0], 1, bs, D), dtype=torch.bfloat16)
+        return out_k, out_v
+
+    class _StubGrid:
+        def __getitem__(self, _lnc):
+            return _stub_call
+
+    stub_grid = _StubGrid()
+
+    monkeypatch.setattr(A, "_FP8_PREFILL_GATHER", True)
+    monkeypatch.setattr(NU, "can_run_kernel", lambda *a, **kw: True)
+    monkeypatch.setenv("VLLM_NEURON_ERGO_FP8_PREFILL_KV_GATHER_KERNEL", "1")
+    monkeypatch.setattr(hop, "wrap_nki", lambda _fn: stub_grid)
+
+    captured = {}
+
+    def _fw(gm, example_inputs):
+        captured["gm"] = gm
+        return gm.forward
+
+    class _Mod(torch.nn.Module):
+        def forward(self, bt, prior):
+            k, v, t = layer._prefill_bf16_cache_for(
+                layer.k_cache, layer.v_cache, bt, prior_tokens=prior, num_tokens=2048
+            )
+            return k, v, t
+
+    torch._dynamo.reset()
+    comp = torch.compile(_Mod(), backend=aot_autograd(fw_compiler=_fw), fullgraph=True)
+    bt = torch.arange(N, dtype=torch.int32).reshape(1, N)
+    prior = torch.tensor([0], dtype=torch.int32)
+    comp(bt, prior)
+
+    gm = captured["gm"]
+    shape_ops = {
+        torch.ops.aten.view.default,
+        torch.ops.aten.reshape.default,
+        torch.ops.aten._unsafe_view.default,
+        torch.ops.aten.transpose.int,
+    }
+    for n in gm.graph.nodes:
+        if n.op == "call_function" and n.target == torch.ops.aten.view.dtype:
+            inp_meta = n.args[0].meta["val"]
+            out_meta = n.meta["val"]
+            assert inp_meta.dtype == torch.uint8 and out_meta.dtype == torch.float8_e4m3fn
+            assert inp_meta.shape == out_meta.shape  # same-width bitcast only!
+            for u in n.users:
+                assert u.target not in shape_ops, f"unexpected reshape {u.target} on FP8 cache view!"
+

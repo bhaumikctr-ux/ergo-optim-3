@@ -1938,7 +1938,11 @@ class NeuronScheduler(Scheduler):
             "decode_steps_per_prefill=%d decode_target_ms=%g prefix_refresh_s=%g "
             "ttft_guard_s=%g ttft_guard_target_ms=%g waiting_order=%s "
             "waiting_order_age_s=%g waiting_order_boost=%g waiting_skip_s=%g "
-            "prefill_pass_tokens=%d",
+            "waiting_fit_first=%s prioritize_completed_kv_holding=%s "
+            "prefill_pass_tokens=%d prefill_pass_debt_ratio=%g prefill_pass_max_wait_s=%g "
+            "interleave_itl_guard=%s interleave_subchunk_guard=%s "
+            "interleave_elastic_tiers=%s interleave_max_decode_steps=%d "
+            "decode_admission_itl_margin_ms=%g decode_admission_itl_min_seqs=%d",
             self._control_file,
             new[0],
             self._diag_state(),
@@ -1951,7 +1955,17 @@ class NeuronScheduler(Scheduler):
             self.waiting_order_age_s,
             self.waiting_order_boost,
             self.waiting_skip_s,
+            self.waiting_fit_first,
+            self.prioritize_completed_kv_holding,
             self.prefill_pass_tokens,
+            self.prefill_pass_debt_ratio,
+            self.prefill_pass_max_wait_s,
+            self.interleave_itl_guard,
+            self.interleave_subchunk_guard,
+            self.interleave_elastic_tiers,
+            self.interleave_max_decode_steps,
+            self.decode_admission_itl_margin_s * 1e3,
+            self.decode_admission_itl_min_seqs,
         )
         self._log_scheduler_options()
 
@@ -2227,7 +2241,10 @@ class NeuronScheduler(Scheduler):
         )
         if len(cur_itls) >= min_seqs:
             p90_idx = min(len(cur_itls) - 1, math.ceil(0.9 * len(cur_itls)) - 1)
-            if cur_itls[p90_idx] > budget_s:
+            # cur_itls already includes prefill interleaving; compare against full target
+            # (not target - margin_s) so healthy interleaved serving below target is not
+            # false-throttled, while pure decode ITL above still preserves margin_s headroom.
+            if cur_itls[p90_idx] > target:
                 return True
         return False
 

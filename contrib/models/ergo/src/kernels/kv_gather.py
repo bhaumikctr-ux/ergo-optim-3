@@ -157,13 +157,15 @@ def ergo_fp8_prefill_kv_gather_kernel(
                 nisa.tensor_copy(dst=k_bf16_buf[0:th, 0 : 2 * D], src=k_fp8_buf[0:th, 0 : 2 * D])
 
             # Even tokens (lane 0: indices 0, 2, ..., 2*D-2) -> [0:th, 0:D]
+            # Plain contiguous dst slices (matching nkilib load_kv_cache) so neuronx-cc 2.29's
+            # partition-stride validator always inspects the direct bf16 extent.
             nisa.tensor_copy(
-                dst=k_un_buf.ap(pattern=[[2 * D, th], [1, D]], offset=0),
+                dst=k_un_buf[0:th, 0:D],
                 src=k_bf16_buf.ap(pattern=[[2 * D, th], [2, D]], offset=0),
             )
             # Odd tokens (lane 1: indices 1, 3, ..., 2*D-1) -> [0:th, D:2*D]
             nisa.tensor_copy(
-                dst=k_un_buf.ap(pattern=[[2 * D, th], [1, D]], offset=D),
+                dst=k_un_buf[0:th, D : 2 * D],
                 src=k_bf16_buf.ap(pattern=[[2 * D, th], [2, D]], offset=1),
             )
             nisa.dma_copy(

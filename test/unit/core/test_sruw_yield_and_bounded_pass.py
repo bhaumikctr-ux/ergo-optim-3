@@ -404,3 +404,99 @@ def test_adversarial_sruw_yield_and_pass_fuzz_zero_starvation():
     assert len(drained) == 60
     assert len(set(drained)) == 60
 
+
+def test_control_file_hot_reload_all_opt4_opt5_options_and_restore_on_empty(tmp_path):
+    """Verify VLLM_NEURON_SCHEDULER_CONTROL_FILE cleanly hot-reloads every Opt 4 & Opt 5
+    option (and restores startup values when emptied without clobbering defaults)."""
+    import os
+
+    cfg_file = tmp_path / "ergo_sched_opt1to6.cfg"
+    cfg_file.write_text("", encoding="utf-8")
+
+    s = _make_queue_sched([], hbm_hits={}, waiting_order="hit_first", now=10.0)
+    startup = _base_options(
+        waiting_order="sruw_yield",
+        waiting_fit_first=True,
+        prioritize_completed_kv_holding=True,
+        prefill_pass_tokens=8192,
+        prefill_pass_debt_ratio=0.5,
+        prefill_pass_max_wait_s=120.0,
+        interleave_itl_guard=True,
+        interleave_subchunk_guard=True,
+        interleave_elastic_tiers=True,
+        interleave_max_decode_steps=12,
+        decode_target_ms=95.0,
+        decode_admission_itl_margin_ms=10.0,
+        decode_admission_itl_min_seqs=10,
+    )
+    s._startup_scheduler_options = dict(startup)
+    s._startup_diag = {"eviction_log": "", "step_trace": ""}
+    s._diag_requested = dict(s._startup_diag)
+    s._set_scheduler_options(startup)
+    s._control_file = str(cfg_file)
+    s._control_checked_at = None
+    s._control_mtime = None
+    s._prefill_steps_since_decode = 0
+    s._interleave_decode_steps = 0
+    s._logged_decode_steps = None
+    s._subchunk_warned = False
+    s._apply_diag_options = lambda diag: None
+    s._diag_state = lambda: ""
+    s._log_scheduler_options = lambda: None
+
+    # 1) Empty fresh control file preserves every startup Opt 4/5 value!
+    s._reload_control_file()
+    assert s.waiting_order == "sruw_yield"
+    assert s.waiting_fit_first is True
+    assert s.prioritize_completed_kv_holding is True
+    assert s.prefill_pass_debt_ratio == 0.5
+    assert s.prefill_pass_max_wait_s == 120.0
+    assert s.interleave_elastic_tiers is True
+    assert s.interleave_max_decode_steps == 12
+    assert pytest.approx(s.decode_admission_itl_margin_s) == 0.010
+    assert s.decode_admission_itl_min_seqs == 10
+
+    # 2) Live edit overrides all Opt 4/5 options cleanly!
+    cfg_file.write_text(
+        "\n".join(
+            [
+                "waiting_order=hit_first",
+                "waiting_fit_first=0",
+                "prioritize_completed_kv_holding=0",
+                "prefill_pass_debt_ratio=1.0",
+                "prefill_pass_max_wait_s=60",
+                "interleave_elastic_tiers=0",
+                "interleave_max_decode_steps=16",
+                "decode_target_ms=98",
+                "decode_admission_itl_margin_ms=8",
+                "decode_admission_itl_min_seqs=12",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    os.utime(cfg_file, ns=(cfg_file.stat().st_atime_ns, cfg_file.stat().st_mtime_ns + 2_000_000))
+    s._clock_now = 15.0
+    s._reload_control_file()
+    assert s.waiting_order == "hit_first"
+    assert s.waiting_fit_first is False
+    assert s.prioritize_completed_kv_holding is False
+    assert s.prefill_pass_debt_ratio == 1.0
+    assert s.prefill_pass_max_wait_s == 60.0
+    assert s.interleave_elastic_tiers is False
+    assert s.interleave_max_decode_steps == 16
+    assert pytest.approx(s.decode_target_s) == 0.098
+    assert pytest.approx(s.decode_admission_itl_margin_s) == 0.008
+    assert s.decode_admission_itl_min_seqs == 12
+
+    # 3) Truncating control file restores startup Opt 4/5 values!
+    cfg_file.write_text("", encoding="utf-8")
+    os.utime(cfg_file, ns=(cfg_file.stat().st_atime_ns, cfg_file.stat().st_mtime_ns + 4_000_000))
+    s._clock_now = 20.0
+    s._reload_control_file()
+    assert s.waiting_order == "sruw_yield"
+    assert s.interleave_elastic_tiers is True
+    assert s.prefill_pass_debt_ratio == 0.5
+    assert pytest.approx(s.decode_admission_itl_margin_s) == 0.010
+    assert s.decode_admission_itl_min_seqs == 10
+
+
