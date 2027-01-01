@@ -187,6 +187,14 @@ def verify_block_tiered_enabled() -> bool:
     return os.environ.get("VLLM_NEURON_ERGO_VERIFY_BLOCK_TIERED", "0") == "1"
 
 
+def fp8_prefill_kv_gather_kernel_enabled() -> bool:
+    """Opt-in single-pass runtime-bounded LNC=2 NKI FP8 prefill KV gather+dequant+unswizzle
+    kernel (``kernels/kv_gather.py``, ``VLLM_NEURON_ERGO_FP8_PREFILL_KV_GATHER_KERNEL=1``).
+    Default off (preserves torch ``index_select`` + ``_prefill_bf16_cache``). Read at trace time.
+    """
+    return os.environ.get("VLLM_NEURON_ERGO_FP8_PREFILL_KV_GATHER_KERNEL", "0") == "1"
+
+
 # nkilib's attention_block_tkg takes at most 8 new tokens per request (its docstring: S_tkg <= 8).
 _BLOCK_VERIFY_MAX_S = 8
 # With fewer than 4 DCP ranks attention_decode resolves the CP output collective to REDUCE_SCATTER, and nkilib 2.34's
@@ -378,7 +386,28 @@ class ErgoAttention(nn.Module):
         k = k.transpose(3, 4).reshape(nb, heads, half * 2, d)
         return k.contiguous(), v.contiguous()
 
-    def _prefill_bf16_cache_for(self, k_cache, v_cache, block_table):
+    def _fp8_prefill_gather_by_kernel(self, k_cache, v_cache, n_blocks: int) -> bool:
+        """Whether ``_prefill_bf16_cache_for`` uses ``kernels/kv_gather.py`` (LNC=2 single-pass)."""
+        if not fp8_prefill_kv_gather_kernel_enabled():
+            return False
+        if (
+            self.num_kv_heads_per_rank != 1
+            or self.dtype != torch.bfloat16
+            or k_cache.dtype not in _FP8_DTYPES
+            or v_cache.dtype not in _FP8_DTYPES
+            or k_cache.dim() != 5
+            or v_cache.dim() != 4
+            or n_blocks <= 0
+            or n_blocks % 2 != 0
+        ):
+            return False
+        from vllm_neuron.utils.neuron_utils import can_run_kernel
+
+        return can_run_kernel(k_cache)
+
+    def _prefill_bf16_cache_for(
+        self, k_cache, v_cache, block_table, *, prior_tokens=None, num_tokens: int = 0
+    ):
         """``_prefill_bf16_cache`` for the blocks of ``block_table`` only.
 
         Returns (k, v, table): the BF16 copy of the gathered blocks and the table remapped
@@ -386,12 +415,61 @@ class ErgoAttention(nn.Module):
         negative, read as the first block would be by ``clamp``). Shapes are static (the
         table's size), so the graph traces the same for every request. Falls back to the
         whole pool when the table has at least as many entries as the pool has blocks.
+
+        With ``VLLM_NEURON_ERGO_FP8_PREFILL_KV_GATHER_KERNEL=1``, fuses indirect gather,
+        dequant, and K-unswizzle into one runtime-bounded LNC=2 NKI kernel pass over only
+        the segment-aligned active blocks covering ``prior_tokens // dcp_size + num_tokens``.
         """
         n = block_table.numel()
         if not _FP8_PREFILL_GATHER or n >= k_cache.shape[0]:
             k, v = self._prefill_bf16_cache(k_cache, v_cache)
             return k, v, block_table
         flat = block_table.reshape(-1).to(torch.int64)
+        if self._fp8_prefill_gather_by_kernel(k_cache, v_cache, n):
+            from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+            from vllm_neuron.functional.attention.attention_segmented_cte import _get_cp_seg_size
+            from vllm_neuron.utils.hardware_config import get_logical_nc_config
+
+            from .kernels.kv_gather import ergo_fp8_prefill_kv_gather_kernel
+
+            block_size = int(v_cache.shape[2])
+            lnc = get_logical_nc_config()
+            seg_size = _get_cp_seg_size(int(num_tokens)) if num_tokens > 0 else 0
+            total_heads = int(getattr(self, "num_heads_per_rank", 1)) * int(self.dcp_size)
+            # Only bound n_live_blocks below n when segmented_attention_cp will execute the
+            # NKI kernel (which stops at active_block_offset + seg_size // block_size). When
+            # the torch fallback would run (seg_size == 0 or total_heads % lnc != 0), gather
+            # all n blocks so full-table bmm never reads uninitialized HBM.
+            if (
+                prior_tokens is not None
+                and seg_size > 0
+                and int(num_tokens) % seg_size == 0
+                and total_heads % lnc == 0
+            ):
+                prior_local = (
+                    prior_tokens.reshape(-1)[:1].reshape(1, 1).to(torch.int32) // int(self.dcp_size)
+                ).clamp(min=0)
+                num_q_chunks = max(1, int(num_tokens) // seg_size)
+                max_prior_chunk = prior_local + (num_q_chunks - 1) * (seg_size // int(self.dcp_size))
+                num_active_blks = seg_size // max(1, block_size)
+                raw_blks = (max_prior_chunk // max(1, block_size)) + num_active_blks
+                # +2 block cushion, rounded up to a multiple of lnc (even for LNC=2).
+                live_blocks = (
+                    ((raw_blks + 2 + lnc - 1) // lnc) * lnc
+                ).clamp(min=min(n, max(lnc, num_active_blks)), max=n)
+            else:
+                live_blocks = torch.full((1, 1), n, dtype=torch.int32, device=flat.device)
+            k, v = wrap_nki(ergo_fp8_prefill_kv_gather_kernel)[lnc](
+                K_cache=k_cache,
+                V_cache=v_cache,
+                block_ids=flat.to(torch.int32).reshape(n, 1),
+                n_live_blocks=live_blocks,
+                inv_k_scale=1.0 / float(self.k_scale_float),
+                inv_v_scale=1.0 / float(self.v_scale_float),
+            )
+            rows = torch.arange(n, dtype=torch.int64, device=flat.device)
+            table = torch.where(flat < 0, flat, rows).reshape(block_table.shape)
+            return k, v, table.to(block_table.dtype)
         ids = flat.clamp(min=0)
         # Exact multiples of _SAFE_GATHER_MAX_CHUNK (128) — such as 2,048 global blocks at
         # 524K context — lower with zero remainder tiles on neuronx-cc 2.29 (no [NCC_EBIR026])
@@ -775,7 +853,7 @@ class ErgoAttention(nn.Module):
             block_tables = md["block_table_tensor"]
             if fp8_packed and _FP8_PREFILL_BF16:
                 k_cache, v_cache, block_tables = self._prefill_bf16_cache_for(
-                    k_cache, v_cache, block_tables
+                    k_cache, v_cache, block_tables, prior_tokens=prior, num_tokens=tokens
                 )
                 fp8_packed = False
             out = NF.segmented_attention_cp(

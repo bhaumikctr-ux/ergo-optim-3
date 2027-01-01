@@ -244,6 +244,10 @@ if TYPE_CHECKING:
     # slot's ring is on one rank of the 8, which computes all 8 query heads of its KV head for the requests it holds:
     # ring memory / 8 and ring reads / 8 at a full batch. Needs num_key_value_heads to divide the rank count.
     VLLM_NEURON_DSPARK_GROUP_RING: int = 0
+    # 1 = allow single-DP (dp_size == 1) early partial-prefill DSpark skip even when
+    # _group_spec_enabled would otherwise inhibit it, skipping dummy draft dispatch cleanly.
+    # Default 0 preserves legacy behavior.
+    VLLM_NEURON_DSPARK_GROUP_RING_EARLY_SKIP: int = 0
     # 1 = a DSpark server with an explicit num_seqs_buckets list also gets the small request buckets whose verify
     # steps stay at 64 rows or fewer (batch x (K + 1)), so a step with few requests does not pad to the largest one.
     VLLM_NEURON_DSPARK_VERIFY_BUCKETS: int = 0
@@ -578,6 +582,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_NEURON_DSPARK_GROUP_RING": lambda: _optional_perf_flag_int(
         "VLLM_NEURON_DSPARK_GROUP_RING"
+    ),
+    "VLLM_NEURON_DSPARK_GROUP_RING_EARLY_SKIP": lambda: _optional_perf_flag_int(
+        "VLLM_NEURON_DSPARK_GROUP_RING_EARLY_SKIP"
     ),
     "VLLM_NEURON_DSPARK_VERIFY_BUCKETS": lambda: _optional_perf_flag_int(
         "VLLM_NEURON_DSPARK_VERIFY_BUCKETS"

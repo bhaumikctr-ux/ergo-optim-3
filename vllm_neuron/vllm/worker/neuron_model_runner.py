@@ -9094,7 +9094,7 @@ class NeuronModelRunner(
                 # on the busy ranks. Dispatch a KV-safe dummy draft so those
                 # collectives stay in lockstep. No-op unless the draft shards
                 # embedding/lm_head over the enlarged TP group.
-                if self._group_spec_enabled:
+                if self._group_spec_enabled and not early_dspark_prefill:
                     num_spec = self.drafter.num_speculative_tokens
                     ctx_bucket = None
                     if self._step_max_decode_ctx_len > 0:
@@ -12061,10 +12061,18 @@ class NeuronModelRunner(
         before decode begins, and its drafted tokens are discarded because the chunk is not final.
         Skipping ``draft_pre`` on such chunks is bit-exact and avoids ~25 ms/chunk of wasted work.
         """
+        dp_active = (
+            self._dp_collectives_active()
+            if hasattr(self, "_dp_collectives_active")
+            else False
+        )
+        group_blocks = getattr(self, "_group_spec_enabled", False) and (
+            dp_active or not envs.VLLM_NEURON_DSPARK_GROUP_RING_EARLY_SKIP
+        )
         if (
             scheduler_output is None
             or not isinstance(self.drafter, DSparkProposer)
-            or getattr(self, "_group_spec_enabled", False)
+            or group_blocks
             or self.input_batch is None
             or self.input_batch.num_reqs == 0
         ):

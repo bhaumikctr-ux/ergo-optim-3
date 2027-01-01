@@ -117,6 +117,13 @@ def fused_router() -> bool:
     return os.environ.get("VLLM_NEURON_ERGO_FUSED_ROUTER", "0") == "1"
 
 
+def prefill_fused_epilogue() -> bool:
+    """``VLLM_NEURON_ERGO_PREFILL_FUSED_EPILOGUE=1``: extend ``FUSED_ROUTER`` (K1) and
+    ``FUSED_POST_FFN`` (K1b) to SP prefill chunks where each core's local shard satisfies
+    ``1 <= T_local <= 128`` (e.g. ``T=512..4096`` at ``TP=64``). Off by default."""
+    return os.environ.get("VLLM_NEURON_ERGO_PREFILL_FUSED_EPILOGUE", "0") == "1"
+
+
 def _use_fused_norm_gate(x: torch.Tensor) -> bool:
     if not _FUSED_NORM_GATE or x.dim() != 2 or x.shape[1] < 128:
         return False
@@ -132,10 +139,12 @@ def _use_fused_router(
     attn_only: bool,
     dtype: torch.dtype,
     num_experts: int,
+    sp: bool = False,
 ) -> bool:
+    phase_ok = is_decode or (sp and prefill_fused_epilogue())
     if (
         not fused_router()
-        or not is_decode
+        or not phase_ok
         or dense
         or attn_only
         or dtype != torch.bfloat16
@@ -157,10 +166,12 @@ def _use_fused_post_ffn(
     attn_only: bool,
     has_next_norm: bool,
     dtype: torch.dtype,
+    sp: bool = False,
 ) -> bool:
+    phase_ok = is_decode or (sp and prefill_fused_epilogue())
     if (
         not fused_post_ffn()
-        or not is_decode
+        or not phase_ok
         or dense
         or attn_only
         or not has_next_norm
@@ -364,7 +375,11 @@ class ErgoDecoderLayer(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Reduced MoE ``(routed, shared)`` FP32 tensors before ``shared_norm`` and sum."""
         sp = not is_decode and self.world_size > 1
-        if sp and routing is None and route_local():
+        if sp and routing is not None:
+            # Fused prefill prologue router (VLLM_NEURON_ERGO_PREFILL_FUSED_EPILOGUE=1) produced
+            # this core's [T_local, 2k] routing shard; all-gather to [T, 2k] before MoE.
+            routing = self.tp_group.all_gather(routing, dim=0)
+        elif sp and routing is None and route_local():
             # Route this core's own rows and gather the routing (weights and ids, [T, 2k] fp32), not
             # route every row on every core. Rows are independent, so the values are the same.
             routing = self.tp_group.all_gather(self.mlp.route_rows(x), dim=0)
@@ -433,6 +448,7 @@ class ErgoDecoderLayer(nn.Module):
         next_input_norm_weight=None,
     ):
         residual = hidden_states
+        sp = not is_decode and self.world_size > 1
         use_k1 = _use_fused_router(
             hidden_states,
             is_decode=is_decode,
@@ -440,6 +456,7 @@ class ErgoDecoderLayer(nn.Module):
             attn_only=self.attn_only,
             dtype=self.dtype,
             num_experts=0 if self.dense else self.mlp.num_experts,
+            sp=sp,
         )
         use_k1b = _use_fused_post_ffn(
             hidden_states,
@@ -448,6 +465,7 @@ class ErgoDecoderLayer(nn.Module):
             attn_only=self.attn_only,
             has_next_norm=next_input_norm_weight is not None,
             dtype=self.dtype,
+            sp=sp,
         )
         if _use_fused_norm_gate(hidden_states):
             from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
@@ -690,7 +708,7 @@ class ErgoModel(nn.Module):
         token_mask = md0["slot_mapping"] > 0 if md0 is not None else None
         aux = []
         pre_normed_x = None
-        use_post_ffn_flag = is_decode and fused_post_ffn()
+        use_post_ffn_flag = (is_decode or (sp and prefill_fused_epilogue())) and fused_post_ffn()
         num_layers = len(self.layers)
         for idx, layer in enumerate(self.layers):
             if idx in self.aux_hidden_state_layers:

@@ -139,6 +139,19 @@ def fp8_cte_opt() -> bool:
     return os.environ.get("VLLM_NEURON_ERGO_FP8_CTE_OPT", "0").strip() == "1"
 
 
+def mxfp4_cte_dge() -> str:
+    """DMA descriptor mode for ``ergo_moe_cte_mx_opt_kernel`` (``VLLM_NEURON_ERGO_MXFP4_CTE_DGE``):
+    ``auto`` (default), ``hw``, or ``hw2`` (dual-queue Sync + Scalar hardware DGE)."""
+    raw = os.environ.get("VLLM_NEURON_ERGO_MXFP4_CTE_DGE", "").strip().lower()
+    if not raw:
+        return _TKG_DGE_DEFAULT
+    if raw not in _TKG_DGE_MODES:
+        raise ValueError(
+            f"VLLM_NEURON_ERGO_MXFP4_CTE_DGE must be one of {_TKG_DGE_MODES}, got {raw!r}"
+        )
+    return raw
+
+
 def compute_expected_max_busy_experts(
     T: int, num_experts: int = 256, top_k: int = 8, num_ranks: int = 64
 ) -> float:
@@ -807,6 +820,7 @@ class ErgoMoE(nn.Module):
                     dn_sc=self.dn_sc,
                     expert_norm=self.expert_norm,
                     eps=self.eps,
+                    dge=mxfp4_cte_dge(),
                     max_block_tiles=max_block_tiles,
                 )
                 out = out[0] if isinstance(out, (tuple, list)) else out

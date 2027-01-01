@@ -79,6 +79,8 @@ SWITCHES: dict[str, Switch] = {
     # --- Ergo graph switches, off by default, read as "1" (model.py / attention.py / moe.py) ---
     _E + "FP8_PREFILL_GATHER": _graph("0", "1", "attention.py"),
     _E + "FP8_PREFILL_KV_WRITE_KERNEL": _graph("0", "1", "attention.py"),
+    _E + "FP8_PREFILL_KV_GATHER_KERNEL": _graph("0", "1", "attention.py"),
+    _E + "PREFILL_FUSED_EPILOGUE": _graph("0", "1", "model.py"),
     _E + "PREFILL_SPLIT_REDUCE": _graph("0", "1", "model.py"),
     _E + "FUSED_NORM_GATE": _graph("0", "1", "model.py"),
     _E + "FUSED_POST_FFN": _graph("0", "1", "model.py"),
@@ -117,6 +119,7 @@ SWITCHES: dict[str, Switch] = {
     _E + "FP32_REDUCE": _graph("all", "off", "reduce.py"),
     _E + "VERIFY_ATTN": _graph("rows", "block", "attention.py"),
     _E + "TKG_DGE": _graph("auto", "hw2", "moe.py"),
+    _E + "MXFP4_CTE_DGE": _graph("auto", "hw2", "moe.py"),
     _E + "TKG_NBUF": _graph("6", "4", "moe.py"),
     _E + "DENSE4_MIN_T": _graph("0", "16", "moe.py"),
     _E + "MOE_PREFILL_BLOCK": _graph("256", "auto", "moe.py"),
@@ -182,6 +185,10 @@ SWITCHES: dict[str, Switch] = {
     _P + "DSPARK_WINDOW": _graph("unset", "4096", "vllm_neuron/envs.py"),
     _P + "DSPARK_RING_KERNEL": _graph("0", "1", "vllm_neuron/envs.py"),
     _P + "DSPARK_GROUP_RING": _graph("0", "1", "vllm_neuron/envs.py"),
+    _P + "DSPARK_GROUP_RING_EARLY_SKIP": Switch(
+        "0", "host", SETTINGS, read_in="vllm_neuron/envs.py",
+        evidence="Host-side single-DP guard permitting early partial-prefill DSpark skip without dummy draft dispatch.",
+    ),
     _P + "DSPARK_RING_LNC2": _graph("0", "1", "vllm_neuron/functional/attention/ring_attention.py"),
     _P + "DSPARK_RING_EXTRA_SLOTS": _graph("0", "8", "vllm_neuron/envs.py"),
     _P + "DSPARK_RING_PREFIX_CACHE": Switch(

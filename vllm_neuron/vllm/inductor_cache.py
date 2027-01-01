@@ -286,6 +286,8 @@ def _model_graph_switches() -> dict[str, str]:
     for name in (
         "VLLM_NEURON_ERGO_FP8_PREFILL_GATHER",
         "VLLM_NEURON_ERGO_FP8_PREFILL_KV_WRITE_KERNEL",
+        "VLLM_NEURON_ERGO_FP8_PREFILL_KV_GATHER_KERNEL",
+        "VLLM_NEURON_ERGO_PREFILL_FUSED_EPILOGUE",
         "VLLM_NEURON_ERGO_PREFILL_SPLIT_REDUCE",
         "VLLM_NEURON_ERGO_FUSED_NORM_GATE",
         "VLLM_NEURON_ERGO_FUSED_POST_FFN",
@@ -334,6 +336,7 @@ def _model_graph_switches() -> dict[str, str]:
         ("VLLM_NEURON_ERGO_EXPERT_FP8", "e5m2"),
         # decode MoE NKI kernel DMA descriptor mode and weight multi-buffer count
         ("VLLM_NEURON_ERGO_TKG_DGE", "auto"),
+        ("VLLM_NEURON_ERGO_MXFP4_CTE_DGE", "auto"),
         ("VLLM_NEURON_ERGO_TKG_NBUF", "6"),
         # K3 static dense-4 mid-T decode/verify MoE crossover threshold (0 = off)
         ("VLLM_NEURON_ERGO_DENSE4_MIN_T", "0"),
