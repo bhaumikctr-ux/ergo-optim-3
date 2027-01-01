@@ -393,10 +393,16 @@ class ErgoAttention(nn.Module):
             return k, v, block_table
         flat = block_table.reshape(-1).to(torch.int64)
         ids = flat.clamp(min=0)
-        k, v = self._prefill_bf16_cache(
-            _safe_index_select_0(k_cache, ids),
-            _safe_index_select_0(v_cache, ids),
-        )
+        # Exact multiples of _SAFE_GATHER_MAX_CHUNK (128) — such as 2,048 global blocks at
+        # 524K context — lower with zero remainder tiles on neuronx-cc 2.29 (no [NCC_EBIR026])
+        # and avoid splitting each layer's K/V gather into 16x index_select(128) + torch.cat
+        # (~175 ms/chunk regression across 16 global layers). Non-multiples still route through
+        # _safe_index_select_0.
+        if n > 0 and n % _SAFE_GATHER_MAX_CHUNK == 0:
+            k_g, v_g = k_cache.index_select(0, ids), v_cache.index_select(0, ids)
+        else:
+            k_g, v_g = _safe_index_select_0(k_cache, ids), _safe_index_select_0(v_cache, ids)
+        k, v = self._prefill_bf16_cache(k_g, v_g)
         rows = torch.arange(n, dtype=torch.int64, device=flat.device)
         table = torch.where(flat < 0, flat, rows).reshape(block_table.shape)
         return k, v, table.to(block_table.dtype)

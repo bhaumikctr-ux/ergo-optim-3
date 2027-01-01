@@ -486,6 +486,48 @@ def test_e6_fp8_prefill_gather_uses_safe_pow2_index_select(monkeypatch, n_table)
         assert tbl_g[0, :-1].tolist() == list(range(n_table - 1))
 
 
+@pytest.mark.parametrize(
+    "n_table,expected_gather_lens",
+    [
+        (2048, [2048, 2048]),  # 524K DCP=8 global table: single fast gather per K/V (no 16x split)
+        (1024, [1024, 1024]),
+        (256, [256, 256]),
+        (216, [128, 64, 16, 8, 128, 64, 16, 8]),  # non-multiple of 128 still chunked safely
+    ],
+)
+def test_e6_fp8_prefill_gather_fastpath_for_128_multiples(monkeypatch, n_table, expected_gather_lens):
+    """Exact multiples of 128 (like 2,048 global blocks at 524K) use a single index_select per K/V
+    instead of 16x index_select(128) + torch.cat; non-multiples stay chunked via _safe_index_select_0."""
+    monkeypatch.setattr(attn_mod, "_FP8_PREFILL_GATHER", True)
+    attn = object.__new__(attn_mod.ErgoAttention)
+    nn.Module.__init__(attn)
+    attn.dtype = torch.bfloat16
+    attn.fp8_packed = False
+    attn.k_scale_float = 1.0
+    attn.v_scale_float = 1.0
+    attn._prefill_bf16_cache = lambda k, v: (k.to(torch.bfloat16), v.to(torch.bfloat16))
+
+    nb = n_table + 16
+    k_cache = torch.arange(nb * 2, dtype=torch.float32).reshape(nb, 2).to(torch.bfloat16)
+    v_cache = (torch.arange(nb * 2, dtype=torch.float32) + 5000).reshape(nb, 2).to(torch.bfloat16)
+    block_table = torch.arange(n_table, dtype=torch.int32).reshape(1, n_table)
+
+    seen_lens: list[int] = []
+    orig_is = torch.Tensor.index_select
+
+    def _spy(self, dim, index):
+        if dim == 0:
+            seen_lens.append(int(index.shape[0]))
+        return orig_is(self, dim, index)
+
+    monkeypatch.setattr(torch.Tensor, "index_select", _spy)
+    k_g, v_g, _ = attn._prefill_bf16_cache_for(k_cache, v_cache, block_table)
+    assert seen_lens == expected_gather_lens
+    ids = block_table.reshape(-1).to(torch.int64)
+    assert torch.equal(k_g, orig_is(k_cache, 0, ids))
+    assert torch.equal(v_g, orig_is(v_cache, 0, ids))
+
+
 # ===========================================================================
 # 7. Exhaustive Routing Conservation, O-Proj Matrix & 35-Flag Cache Orthogonality
 # ===========================================================================

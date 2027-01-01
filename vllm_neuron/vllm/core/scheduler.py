@@ -4463,13 +4463,28 @@ class NeuronScheduler(Scheduler):
             leaves ``len(running) + len(kv_holding_waiting)`` constant, so vLLM's base
             loop would otherwise promote EVERY ready entry and trip
             ``assert len(self.running) <= self.max_num_running_reqs``.
+
+            When ``self._pass_only`` is a promotable entry in ``kv_holding_waiting``,
+            keep it ahead of other promotable entries so ``_hide_from_pass()`` never
+            sees an empty queue after hiding excess entries.
             """
+            pass_target = self._pass_only
+            pass_is_promotable = (
+                pass_target is not None
+                and limit > 0
+                and any(
+                    r is pass_target and _is_promotable_kv_holding(r)
+                    for r in self.kv_holding_waiting
+                )
+            )
             kept: list[Request] = []
             hidden: list[Request] = []
-            promotable_seen = 0
+            promotable_seen = 1 if pass_is_promotable else 0
             for req in self.kv_holding_waiting:
                 if _is_promotable_kv_holding(req):
-                    if promotable_seen < limit:
+                    if pass_is_promotable and req is pass_target:
+                        kept.append(req)
+                    elif promotable_seen < limit:
                         kept.append(req)
                         promotable_seen += 1
                     else:
@@ -4532,7 +4547,10 @@ class NeuronScheduler(Scheduler):
                 and cap_deferred_admission
                 and max_num_running_reqs_override > 0
                 and ready_kv_holding
-                and self._pass_only is None
+                and (
+                    self._pass_only is None
+                    or any(r is self._pass_only for r in ready_kv_holding)
+                )
             ):
                 max_active_room = max(
                     0,
@@ -4574,7 +4592,11 @@ class NeuronScheduler(Scheduler):
         chunk_cap = self._interleave_prefill_chunk_cap(
             prefill_only_step, running_holdback
         )
-        kv_holding_before = len(self.kv_holding_waiting) + len(pass1_saved_kv_holding)
+        kv_holding_before = (
+            len(self.kv_holding_waiting)
+            + len(pass1_saved_kv_holding)
+            + (len(hidden_from_pass[0]) if hidden_from_pass is not None else 0)
+        )
         pass1_failed = False
         try:
             with self._prefill_chunk_budget(prefill_only_step, chunk_cap=chunk_cap):
@@ -4650,6 +4672,13 @@ class NeuronScheduler(Scheduler):
             and max_num_running_reqs_override is not None
             and max_num_running_reqs_override > 0
             and any(_is_promotable_kv_holding(r) for r in self.kv_holding_waiting)
+            and (
+                self._pass_only is None
+                or any(
+                    r is self._pass_only and _is_promotable_kv_holding(r)
+                    for r in self.kv_holding_waiting
+                )
+            )
         ):
             promo_slots = min(max_num_running_reqs_override, max_active_room)
             # Promoting an already-KV-holding waiter moves its seat from

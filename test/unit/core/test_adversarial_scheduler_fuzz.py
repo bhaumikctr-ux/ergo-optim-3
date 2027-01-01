@@ -787,3 +787,62 @@ def test_fuzz_stateful_scheduler_120_episodes_7200_steps(profile_idx, seed):
         # No permanent 0-token livelock when decodes are running
         if not inject_exc and any(not s._is_prefill_request(r) for r in s.running):
             assert zero_streak < 15
+
+
+@pytest.mark.parametrize("prioritize_kv", [True, False])
+def test_pass_only_completed_kv_holding_nonfirst_index_promotes(prioritize_kv):
+    """Regression: when prefill_pass_tokens selects a completed kv_holding_waiting
+    request at index > 0 (e.g. R2 behind R0, R1 whose uncached tails exceed the pass
+    limit), BOTH Pass 1 (prioritize_kv=True) and Step 4a-1 (prioritize_kv=False) must
+    keep _pass_only visible and promote it instead of hiding it before _hide_from_pass()."""
+    s = _make_scheduler(
+        max_running=16,
+        max_active=16,
+        prefill_pass_tokens=2048,
+        prioritize_completed_kv_holding=prioritize_kv,
+        prefill_chunks_per_decode_step=1,
+        decode_steps_per_prefill=1,
+    )
+    # 4 active decodes + 1 huge cold prefill in running
+    decs = [_Req(f"d{i}", prompt_len=4096, computed=4096, num_output=20, status=RequestStatus.RUNNING) for i in range(4)]
+    long_p = _Req("long_cold", prompt_len=300000, computed=4096, num_output=0, status=RequestStatus.RUNNING)
+    s.running = [long_p] + decs
+
+    # 3 completed kv_holding_waiting entries: R0 & R1 exceed pass limit (4096 left), R2 fits (512 left)!
+    r0 = _Req("kv0", prompt_len=100000, computed=95904, status=RequestStatus.WAITING_FOR_REMOTE_KVS)
+    r1 = _Req("kv1", prompt_len=100000, computed=95904, status=RequestStatus.WAITING_FOR_REMOTE_KVS)
+    r2 = _Req("kv2_pass", prompt_len=100000, computed=99488, status=RequestStatus.WAITING_FOR_REMOTE_KVS)
+    s.kv_holding_waiting.extend([r0, r1, r2])
+    s.finished_recving_kv_req_ids.update({"kv0", "kv1", "kv2_pass"})
+    s.waiting.append(_Req("w0", prompt_len=50000, computed=0, status=RequestStatus.WAITING))
+
+    calls = []
+
+    def _base(throttle=False):
+        calls.append((list(r.request_id for r in s.kv_holding_waiting), s.max_num_running_reqs, s.max_num_active_reqs))
+        for r in list(s.kv_holding_waiting):
+            if len(s.running) + len(s.kv_holding_waiting) >= s.max_num_active_reqs:
+                break
+            if r.request_id in s.finished_recving_kv_req_ids:
+                s.kv_holding_waiting.remove(r)
+                r.status = RequestStatus.RUNNING
+                s.running.append(r)
+                rem = r.num_prompt_tokens - r.num_computed_tokens
+                r.num_computed_tokens += rem
+                assert len(s.running) <= s.max_num_running_reqs
+                return _tok_out({r.request_id: rem})
+        return _empty_out()
+
+    s._call_base_schedule = _base
+    out = s.schedule()
+
+    assert out.num_scheduled_tokens == {"kv2_pass": 512}, f"Failed to promote kv2_pass; calls={calls}"
+    assert r2 in s.running
+    assert long_p in s.running
+    assert [r.request_id for r in s.kv_holding_waiting] == ["kv0", "kv1"]
+    assert s.max_num_running_reqs == 16
+    assert s.max_num_active_reqs == 16
+    if prioritize_kv:
+        # Must succeed on Pass 1 directly without needing a wasted retry!
+        assert len(calls) == 1
+
