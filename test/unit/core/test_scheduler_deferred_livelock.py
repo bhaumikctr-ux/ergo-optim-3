@@ -428,3 +428,147 @@ def test_finished_req_or_encoder_side_effects_are_not_clobbered():
     assert call_count == 1
     assert out.total_num_scheduled_tokens == 0
     assert out.finished_req_ids == {"gone_0"}
+
+
+def test_interleave_decode_empty_step_falls_back_to_held_back_prefill(caplog):
+    """Exact 7.1-min Trn2 stall repro: Branch 3.0 hides an active prefill P_long
+    to give [z1, z2] a decode turn, base skips both decodes (0 tokens, no KV work).
+    NeuronScheduler must immediately fall back to P_long in the same step instead
+    of leaving _prefill_steps_since_decode >= 1 and livelocking forever."""
+    p_long = _make_req("p_long", prompt_len=200_000, computed=4096, status=RequestStatus.RUNNING)
+    z1 = _make_req("z1", prompt_len=1000, computed=1107, status=RequestStatus.RUNNING)
+    z1.num_output_placeholders = 8
+    z1.max_tokens = 100
+    z2 = _make_req("z2", prompt_len=1000, computed=1107, status=RequestStatus.RUNNING)
+    z2.num_output_placeholders = 8
+    z2.max_tokens = 100
+    waiters = [_make_req(f"w{i}", prompt_len=5000, computed=0) for i in range(4)]
+
+    s = _build_stub_scheduler([p_long, z1, z2], waiters, [], finished_recving=set())
+    s._prefill_steps_since_decode = 1
+    s._interleave_decode_steps = 0
+    s._state = SchedulerState.ACTIVE_PREFILL
+    s.can_schedule = lambda req: not s.has_prefill_in_running
+
+    calls: list[tuple[list[str], int, int]] = []
+
+    def _fake_base(throttle_prefills=False):
+        rids = [r.request_id for r in s.running]
+        calls.append((rids, s.max_num_running_reqs, s.max_num_active_reqs))
+        if rids == ["z1", "z2"]:
+            # Base skips both z1 & z2 (e.g. async max_tokens L664 holdback).
+            return _empty_output()
+        if rids == ["p_long"]:
+            p_long.num_computed_tokens += 2048
+            return _token_output({"p_long": 2048})
+        return _empty_output()
+
+    s._call_base_schedule = _fake_base
+
+    with caplog.at_level("WARNING"):
+        out = s._schedule()
+
+    # Must have tried [z1, z2] (caps 2, 2), then immediately fallen back to [p_long]
+    # with caps strictly pinned to len(running)=1 so no second prefill can be admitted.
+    assert calls[0] == (["z1", "z2"], 2, 2)
+    assert calls[1] == (["p_long"], 1, 1)
+    assert out.total_num_scheduled_tokens == 2048
+    assert out.num_scheduled_tokens == {"p_long": 2048}
+    assert set(r.request_id for r in s.running) == {"p_long", "z1", "z2"}
+    assert len(s.waiting) == 4
+    assert s.max_num_running_reqs == 24
+    assert s.max_num_active_reqs == 24
+    assert "yielding decode turn to prevent livelock" in caplog.text
+
+
+def test_interleave_decode_empty_step_with_waiting_prefill_resets_turn():
+    """Branch 3.0 with only unschedulable decodes and a waiting prefill (no running
+    prefill) must reset _prefill_steps_since_decode = 0 so the very next schedule()
+    enters Branch 3.2 and admits the waiting prefill instead of spinning forever."""
+    z1 = _make_req("z1", prompt_len=1000, computed=1107, status=RequestStatus.RUNNING)
+    z1.num_output_placeholders = 8
+    z1.max_tokens = 100
+    w0 = _make_req("w0", prompt_len=4096, computed=0)
+
+    s = _build_stub_scheduler([z1], [w0], [], finished_recving=set())
+    s._prefill_steps_since_decode = 1
+    s._interleave_decode_steps = 0
+
+    def _fake_base(throttle_prefills=False):
+        if s.running:
+            return _empty_output()
+        req = s.waiting.popleft()
+        req.status = RequestStatus.RUNNING
+        req.num_computed_tokens = 2048
+        s.running.append(req)
+        return _token_output({req.request_id: 2048})
+
+    s._call_base_schedule = _fake_base
+
+    # Step 1: Branch 3.0 sees z1 schedule 0 tokens -> yields decode turn.
+    out1 = s._schedule()
+    assert out1.total_num_scheduled_tokens == 0
+    assert s._prefill_steps_since_decode == 0
+    assert s._interleave_decode_steps == 0
+
+    # Step 2: Now enters Branch 3.2 and schedules w0!
+    out2 = s._schedule()
+    assert out2.total_num_scheduled_tokens == 2048
+    assert out2.num_scheduled_tokens == {"w0": 2048}
+
+
+def test_async_empty_decode_output_rolls_back_leaked_placeholders(caplog):
+    """If an async non-prefill-chunk step that added placeholders receives empty
+    sampled_token_ids for a still-running request, _update_from_output must roll
+    back the leaked placeholders and computed tokens instead of leaving an immortal
+    L664 zombie."""
+    from vllm_neuron.vllm.core.scheduler import NeuronAsyncScheduler
+
+    req = _make_req("d1", prompt_len=1000, computed=1057, status=RequestStatus.RUNNING)
+    req.num_output_tokens = 50
+    req.max_tokens = 51
+    req.num_output_placeholders = 8
+    req.is_prefill_chunk = False
+    req.is_finished = lambda: False
+    req.pooling_params = None
+
+    s = _build_stub_scheduler([req], [], [], finished_recving=set())
+    s.__class__ = NeuronAsyncScheduler
+    s._grammar_output_cache = None
+    s._pending_kv_send = set()
+    s._ec_locator_by_mm_hash = {}
+    s.interleave_itl_guard = False
+    s._control_file = None
+    s.num_sampled_tokens_per_step = 1
+
+    sched_out = _token_output({"d1": 8})
+    sched_out.scheduled_spec_decode_tokens = {"d1": [-1] * 7}
+    sched_out._neuron_added_placeholders = {"d1": 8}
+
+    # Model runner erroneously returned [] for d1!
+    mro = types.SimpleNamespace(
+        req_ids=["d1"],
+        req_id_to_index={"d1": 0},
+        sampled_token_ids=[[]],
+        kv_connector_output=None,
+        ec_connector_output=None,
+    )
+
+    # Simulate base Scheduler.update_from_output skipping d1 because sampled_token_ids[0] == [].
+    orig_super = NeuronAsyncScheduler.__mro__[2].update_from_output
+    try:
+        from unittest.mock import patch
+
+        with patch.object(
+            NeuronAsyncScheduler.__mro__[2],
+            "update_from_output",
+            return_value={},
+        ):
+            with caplog.at_level("WARNING"):
+                s._update_from_output(sched_out, mro)
+    finally:
+        _ = orig_super
+
+    assert req.num_output_placeholders == 0
+    assert req.num_computed_tokens == 1049
+    assert "rolled back placeholders and computed tokens" in caplog.text

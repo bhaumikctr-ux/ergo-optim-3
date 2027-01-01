@@ -500,3 +500,45 @@ def test_control_file_hot_reload_all_opt4_opt5_options_and_restore_on_empty(tmp_
     assert s.decode_admission_itl_min_seqs == 10
 
 
+def test_sruw_yield_records_skip_needs_and_allows_passing_refused_prefill():
+    """Regression: _note_prefill_refusal and _prefill_waits_for_kv_blocks must treat
+    sruw_yield the same as hit_first so a KV-refused prompt records _skip_needs and
+    another fitting waiting prompt can pass it within waiting_skip_s."""
+    from vllm.v1.request import RequestStatus
+
+    big = _Req("big", 300_000, status=RequestStatus.WAITING)
+    small = _Req("small", 10_000, status=RequestStatus.WAITING)
+    running_dec = _Req("dec", 1000, computed=1050, status=RequestStatus.RUNNING)
+
+    s = _make_queue_sched(
+        [big, small],
+        hbm_hits={"big": 0, "small": 8000},
+        waiting_order="sruw_yield",
+        now=100.0,
+    )
+    s.running = [running_dec]
+    s._failed_kv_allocation = (big, 500)
+    s._refused_prefill = None
+    s._refused_prefill_need = None
+    s._prefill_refusal_warned = False
+    s._free_kv_blocks = lambda: (200,)
+    s.kv_cache_manager.coordinator.last_pool_need = None
+    s.kv_cache_manager.coordinator.sliding_pool = None
+
+    sched_out = SimpleNamespace(total_num_scheduled_tokens=0)
+    s._note_prefill_refusal([running_dec], sched_out)
+
+    # Must record _skip_needs for big under sruw_yield (previously missed!).
+    assert s._skip_needs.get("big") == (700,)
+    assert s._refused_prefill is big
+    assert s._refused_prefill_need == (700,)
+
+    # When another request may pass big, _prefill_waits_for_kv_blocks must return False!
+    s._another_may_pass = lambda req: req is big
+    assert s._prefill_waits_for_kv_blocks() is False
+
+    # When no other request may pass big, it waits until free blocks reach 700.
+    s._another_may_pass = lambda req: False
+    assert s._prefill_waits_for_kv_blocks() is True
+
+

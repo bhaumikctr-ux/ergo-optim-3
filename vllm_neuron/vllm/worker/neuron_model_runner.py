@@ -12109,18 +12109,51 @@ class NeuronModelRunner(
 
         partial_prefill_req_ids = set()
         num_scheduled_tokens = scheduler_output.num_scheduled_tokens
-        for req_id in req_ids:
-            if req_id not in self.requests:
-                continue
-            req_index = self.input_batch.req_id_to_index.get(req_id)
-            if req_index is None:
-                continue
-            req_state = self.requests[req_id]
-            num_computed = self.input_batch.num_computed_tokens_cpu[req_index]
-            num_scheduled = num_scheduled_tokens.get(req_id, 0)
-            num_tokens = getattr(req_state, "num_tokens", req_state.num_prompt_tokens)
-            if num_computed + num_scheduled < num_tokens:
-                partial_prefill_req_ids.add(req_id)
+        scheduled_spec = (
+            getattr(scheduler_output, "scheduled_spec_decode_tokens", None) or ()
+        )
+        # Prefer scheduler-authoritative output counts so concurrent async-output
+        # appends to req_state.output_token_ids cannot inflate req_state.num_tokens
+        # and misclassify a decode step as a partial prefill (which would discard
+        # its sampled tokens and leak async output placeholders).
+        sched_output_tokens: dict[str, int] = {}
+        cached_reqs = getattr(scheduler_output, "scheduled_cached_reqs", None)
+        if cached_reqs is not None:
+            c_ids = getattr(cached_reqs, "req_ids", None) or ()
+            c_out = getattr(cached_reqs, "num_output_tokens", None) or ()
+            for idx, rid in enumerate(c_ids):
+                if idx < len(c_out):
+                    sched_output_tokens[rid] = int(c_out[idx])
+        new_req_ids = {
+            r.req_id
+            for r in (getattr(scheduler_output, "scheduled_new_reqs", None) or ())
+            if hasattr(r, "req_id")
+        }
+
+        with self._batch_mutation_lock():
+            for req_id in req_ids:
+                if req_id in scheduled_spec:
+                    continue
+                if req_id not in self.requests:
+                    continue
+                req_index = self.input_batch.req_id_to_index.get(req_id)
+                if req_index is None:
+                    continue
+                req_state = self.requests[req_id]
+                num_computed = self.input_batch.num_computed_tokens_cpu[req_index]
+                num_scheduled = num_scheduled_tokens.get(req_id, 0)
+                if req_id in sched_output_tokens:
+                    num_tokens = (
+                        int(req_state.num_prompt_tokens) + sched_output_tokens[req_id]
+                    )
+                elif req_id in new_req_ids:
+                    num_tokens = int(req_state.num_prompt_tokens)
+                else:
+                    num_tokens = getattr(
+                        req_state, "num_tokens", req_state.num_prompt_tokens
+                    )
+                if num_computed + num_scheduled < num_tokens:
+                    partial_prefill_req_ids.add(req_id)
 
         return partial_prefill_req_ids
 

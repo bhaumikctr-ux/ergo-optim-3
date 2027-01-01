@@ -2695,7 +2695,79 @@ class NeuronScheduler(Scheduler):
                 if grammar is not None:
                     grammar.rollback(len(jf_tokens))
 
+        added_placeholders = getattr(
+            scheduler_output, "_neuron_added_placeholders", None
+        )
+        placeholders_before: dict[str, int] | None = None
+        if added_placeholders:
+            placeholders_before = {}
+            for req_id in added_placeholders:
+                req = self.requests.get(req_id)
+                if req is not None and req.status == RequestStatus.RUNNING:
+                    placeholders_before[req_id] = int(
+                        getattr(req, "num_output_placeholders", 0) or 0
+                    )
+
         result = super().update_from_output(scheduler_output, model_runner_output)
+
+        # Self-healing guard against async placeholder leaks: if a non-prefill-chunk
+        # step that incremented ``num_output_placeholders`` returns empty sampled tokens
+        # for a still-running request (and no KV load failure occurred), base vLLM skips
+        # both rejection rollback and ``_update_request_with_output``, permanently leaking
+        # placeholders until the request hits ``max_tokens - 1`` and wedges at the async
+        # max_tokens holdback check. Roll back the leaked step's placeholders/computed
+        # count and emit a diagnostic warning.
+        if added_placeholders and placeholders_before:
+            kv_out = getattr(model_runner_output, "kv_connector_output", None)
+            has_invalid_blocks = bool(getattr(kv_out, "invalid_block_ids", None))
+            req_id_to_index = getattr(model_runner_output, "req_id_to_index", None) or {}
+            sampled_out = getattr(model_runner_output, "sampled_token_ids", None)
+            if not has_invalid_blocks and getattr(
+                self, "num_sampled_tokens_per_step", 1
+            ) > 0:
+                for req_id, added in added_placeholders.items():
+                    before_ph = placeholders_before.get(req_id)
+                    if before_ph is None or before_ph < added:
+                        continue
+                    req = self.requests.get(req_id)
+                    if (
+                        req is None
+                        or req.status != RequestStatus.RUNNING
+                        or req.is_finished()
+                        or getattr(req, "pooling_params", None) is not None
+                    ):
+                        continue
+                    req_idx = req_id_to_index.get(req_id)
+                    if req_idx is None:
+                        continue
+                    gen_tokens = (
+                        sampled_out[req_idx]
+                        if sampled_out is not None and req_idx < len(sampled_out)
+                        else []
+                    )
+                    if gen_tokens:
+                        continue
+                    cur_ph = int(getattr(req, "num_output_placeholders", 0) or 0)
+                    if cur_ph >= before_ph and cur_ph >= added:
+                        req.num_output_placeholders -= added
+                        req.num_computed_tokens = max(
+                            0, int(req.num_computed_tokens) - added
+                        )
+                        logger.warning(
+                            "Async output returned 0 tokens for non-prefill-chunk "
+                            "request %s (added_placeholders=%d, before_ph=%d, "
+                            "num_scheduled=%d, prompt=%d, out=%d, max=%d, "
+                            "computed_after_rollback=%d); rolled back placeholders "
+                            "and computed tokens to prevent zombie decode.",
+                            req_id,
+                            added,
+                            before_ph,
+                            int(scheduler_output.num_scheduled_tokens.get(req_id, 0)),
+                            int(getattr(req, "num_prompt_tokens", 0)),
+                            int(getattr(req, "num_output_tokens", 0)),
+                            int(getattr(req, "max_tokens", 0)),
+                            int(req.num_computed_tokens),
+                        )
 
         # Prefill-async pipeline: retire producers from the send-lane once their
         # KV send completes. super() above frees a finished-sending req and deletes
@@ -3641,7 +3713,7 @@ class NeuronScheduler(Scheduler):
             need = (free[0] + shortfall,) + (0,) * (len(free) - 1)
         self._refused_prefill = request
         self._refused_prefill_need = need
-        if self.waiting_order == "hit_first":
+        if self.waiting_order in ("hit_first", "sruw_yield"):
             self._skip_needs[request.request_id] = need
         if not self._prefill_refusal_warned:
             logger.warning(
@@ -3744,10 +3816,10 @@ class NeuronScheduler(Scheduler):
                     )
                     if kv_ready and not self._refusal_unmet(kv_req.request_id):
                         return False
-            # hit_first: another waiting request may go ahead of the refused one
-            # for waiting_skip_s; the refusal stays recorded.
+            # hit_first / sruw_yield: another waiting request may go ahead of
+            # the refused one for waiting_skip_s; the refusal stays recorded.
             return not (
-                self.waiting_order == "hit_first"
+                self.waiting_order in ("hit_first", "sruw_yield")
                 and self._another_may_pass(request)
             )
         self._refused_prefill = None
@@ -5096,6 +5168,83 @@ class NeuronScheduler(Scheduler):
                     if retry2_failed:
                         _restore_step_holdbacks()
 
+        # Livelock guard (Branch 3.0 interleaved decode scheduled 0 tokens):
+        # If every decode in ``running_decodes`` was skipped by the base scheduler
+        # (e.g. async max_tokens holdback or a stalled decode) and returned 0 tokens
+        # with no KV work, Step 8 would not reset ``_prefill_steps_since_decode`` and
+        # Branch 3.0 would re-enter on empty steps forever, locking out held-back
+        # prefills and waiting requests. Yield the decode turn immediately, log full
+        # diagnostics (rate-limited), and fall back to any held-back prefill in this
+        # same step (or let the next step enter Branch 3.2 when none is held back).
+        if (
+            interleave_decode_step
+            and scheduler_output.total_num_scheduled_tokens == 0
+            and not self._scheduler_output_has_kv_work(scheduler_output)
+        ):
+            now = self._clock()
+            last_log = getattr(self, "_empty_interleave_decode_logged_at", None)
+            if last_log is None or now - last_log >= 60.0:
+                self._empty_interleave_decode_logged_at = now
+                diag = [
+                    (
+                        f"{r.request_id}(status={getattr(r, 'status', None)}, "
+                        f"prompt={getattr(r, 'num_prompt_tokens', '?')}, "
+                        f"out={getattr(r, 'num_output_tokens', '?')}, "
+                        f"max={getattr(r, 'max_tokens', '?')}, "
+                        f"comp={getattr(r, 'num_computed_tokens', '?')}, "
+                        f"ph={getattr(r, 'num_output_placeholders', '?')}, "
+                        f"spec={len(getattr(r, 'spec_token_ids', None) or ())}, "
+                        f"elig={getattr(r, 'next_decode_eligible_step', '?')})"
+                    )
+                    for r in self.running
+                ]
+                logger.warning(
+                    "Interleaved decode step scheduled 0 tokens with no KV work "
+                    "(held_back_prefills=%d, waiting=%d, kv_holding_waiting=%d, "
+                    "running_decodes=[%s]); yielding decode turn to prevent livelock.",
+                    len(running_holdback),
+                    len(self.waiting),
+                    len(getattr(self, "kv_holding_waiting", ())),
+                    ", ".join(diag),
+                )
+            self._prefill_steps_since_decode = 0
+            self._interleave_decode_steps = 0
+            if running_holdback:
+                unschedulable_decodes = self.running
+                self.running = running_holdback
+                running_holdback = unschedulable_decodes
+                interleave_decode_step = False
+                prefill_only_step = True
+                # Pin capacity strictly to the held-back prefill(s) so base
+                # scheduling cannot admit a second prefill from waiting or
+                # kv_holding_waiting alongside an ongoing prefill.
+                self.max_num_running_reqs = len(self.running)
+                self.max_num_active_reqs = min(
+                    original_max_num_active_reqs, len(self.running)
+                )
+                self._failed_kv_allocation = None
+                self._pack_cut_stride = (
+                    self._dcp_stride if self._pack > 1 and prefill_only_step else 0
+                )
+                fallback_chunk_cap = self._interleave_prefill_chunk_cap(
+                    prefill_only_step, running_holdback
+                )
+                decode_fallback_failed = False
+                try:
+                    with self._prefill_chunk_budget(
+                        prefill_only_step, chunk_cap=fallback_chunk_cap
+                    ):
+                        scheduler_output = self._call_base_schedule(throttle_prefills)
+                except BaseException:
+                    decode_fallback_failed = True
+                    raise
+                finally:
+                    self._pack_cut_stride = 0
+                    self.max_num_running_reqs = original_max_num_running_reqs
+                    self.max_num_active_reqs = original_max_num_active_reqs
+                    if decode_fallback_failed:
+                        _restore_step_holdbacks()
+
         self._note_prefill_refusal(running_holdback, scheduler_output)
 
         if running_holdback and _is_stalled_empty_prefill():
@@ -5791,6 +5940,7 @@ class NeuronAsyncScheduler(NeuronScheduler, AsyncScheduler):
         safe_num_computed = (
             self.max_model_len - 3 - 2 * self.num_spec_tokens if is_spec else 0
         )
+        added_placeholders: dict[str, int] = {}
         for req_id in scheduler_output.num_scheduled_tokens:
             request = self.requests[req_id]
             if request.is_prefill_chunk:
@@ -5800,7 +5950,9 @@ class NeuronAsyncScheduler(NeuronScheduler, AsyncScheduler):
                 request.use_structured_output and request.num_output_placeholders > 0
             )
             cur_num_spec_tokens = len(spec_decode_tokens.get(req_id, ()))
-            request.num_output_placeholders += 1 + cur_num_spec_tokens
+            added = 1 + cur_num_spec_tokens
+            request.num_output_placeholders += added
+            added_placeholders[req_id] = added
             if not is_spec:
                 continue
             # Sticky: once disabled for this request, stay disabled.
@@ -5812,3 +5964,5 @@ class NeuronAsyncScheduler(NeuronScheduler, AsyncScheduler):
                 request.spec_token_ids = []
             else:
                 request.spec_token_ids = self._spec_token_placeholders
+        if added_placeholders:
+            scheduler_output._neuron_added_placeholders = added_placeholders

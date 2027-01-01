@@ -72,6 +72,8 @@ def _run_sim_kv_gather(
     k_merged = np.zeros((N, 1, block_size, D), dtype=ml_dtypes.bfloat16)
     v_merged = np.zeros((N, 1, block_size, D), dtype=ml_dtypes.bfloat16)
 
+    b_tile = KG.kv_gather_block_tile(N, lnc)
+    step = lnc * b_tile
     monkeypatch.setattr(KG.nl, "num_programs", lambda axes=0: lnc)
     cores = (1, 0) if lnc == 2 else (0,)
     for core in cores:
@@ -84,9 +86,10 @@ def _run_sim_kv_gather(
             inv_k_scale=float(inv_k_scale),
             inv_v_scale=float(inv_v_scale),
         )
-        # Merge disjoint core slices (core c writes indices c, c+lnc, ...)
-        k_merged[core::lnc] = ko[core::lnc]
-        v_merged[core::lnc] = vo[core::lnc]
+        # Merge strictly disjoint b_tile-block chunks owned by core c.
+        for base in range(core * b_tile, N, step):
+            k_merged[base : base + b_tile] = ko[base : base + b_tile]
+            v_merged[base : base + b_tile] = vo[base : base + b_tile]
 
     k_t = torch.from_numpy(k_merged.view(np.uint16).copy()).view(torch.bfloat16)
     v_t = torch.from_numpy(v_merged.view(np.uint16).copy()).view(torch.bfloat16)
@@ -294,6 +297,7 @@ def test_nki_sim_kv_gather_legacy_trn2_float8_e4m3(monkeypatch):
 
     k_merged = np.zeros((N, 1, block_size, D), dtype=ml_dtypes.bfloat16)
     v_merged = np.zeros((N, 1, block_size, D), dtype=ml_dtypes.bfloat16)
+    b_tile = KG.kv_gather_block_tile(N, 2)
     monkeypatch.setattr(KG.nl, "num_programs", lambda axes=0: 2)
     for core in (1, 0):
         monkeypatch.setattr(KG.nl, "program_id", lambda axis=0, c=core: c)
@@ -301,8 +305,9 @@ def test_nki_sim_kv_gather_legacy_trn2_float8_e4m3(monkeypatch):
             K_cache=k_np, V_cache=v_np, block_ids=ids_np, n_live_blocks=live_np,
             inv_k_scale=1.0, inv_v_scale=1.0,
         )
-        k_merged[core::2] = ko[core::2]
-        v_merged[core::2] = vo[core::2]
+        for base in range(core * b_tile, N, 2 * b_tile):
+            k_merged[base : base + b_tile] = ko[base : base + b_tile]
+            v_merged[base : base + b_tile] = vo[base : base + b_tile]
 
     k_ref = k_np[ids_np[:live, 0]].astype(ml_dtypes.bfloat16).transpose(0, 1, 2, 4, 3).reshape(live, 1, block_size, D)
     v_ref = v_np[ids_np[:live, 0]].astype(ml_dtypes.bfloat16)
@@ -595,4 +600,25 @@ def test_uint8_carrier_aot_graph_no_cache_reshape_around_kv_gather(monkeypatch):
             assert inp_meta.shape == out_meta.shape  # same-width bitcast only!
             for u in n.users:
                 assert u.target not in shape_ops, f"unexpected reshape {u.target} on FP8 cache view!"
+
+
+def test_nki_sim_kv_gather_production_n2048_b_tile_128(monkeypatch):
+    """Verify full Ergo 524K geometry (N=2048, block_size=32, D=128, LNC=2) selects B_TILE=128
+    (step=256, max 8 loop iterations/core) and matches torch bit-exact across partial live counts."""
+    assert KG.kv_gather_block_tile(2048, 2) == 128
+    assert KG.kv_gather_block_tile(128, 2) == 64
+    assert KG.kv_gather_block_tile(12, 2) == 2
+
+    pages, block_size, D, N = 64, 32, 128, 2048
+    g = torch.Generator().manual_seed(2048)
+    k_cache = (torch.randn(pages, 1, block_size // 2, D, 2, generator=g) * 2.5).to(torch.float8_e4m3fn)
+    v_cache = (torch.randn(pages, 1, block_size, D, generator=g) * 2.5).to(torch.float8_e4m3fn)
+    block_ids = torch.randint(-3, pages + 3, (N, 1), dtype=torch.int32, generator=g)
+    k_ref, v_ref = _torch_ref_gather(k_cache, v_cache, block_ids)
+
+    for live in (0, 1, 18, 66, 256, 257, 1024, 2048):
+        k_got, v_got = _run_sim_kv_gather(monkeypatch, k_cache, v_cache, block_ids, live, lnc=2)
+        if live > 0:
+            assert torch.equal(k_got[:live], k_ref[:live]), f"K mismatch at live={live}"
+            assert torch.equal(v_got[:live], v_ref[:live]), f"V mismatch at live={live}"
 

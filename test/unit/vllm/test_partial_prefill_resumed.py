@@ -122,3 +122,32 @@ def test_is_decode_row_false_for_resumed_prefill_past_prompt():
     assert runner._is_decode_row(0) is False
     assert runner._is_decode_row(1) is True
     assert runner._is_decode_row(2) is True
+
+
+def test_spec_decode_and_async_output_ahead_not_misclassified_as_partial_prefill():
+    """Regression: concurrent async-output appends to req_state.output_token_ids
+    (inflating req_state.num_tokens ahead of scheduler's num_output_tokens) or
+    spec-decode steps must never be misclassified as partial prefill."""
+    # Simulate worker req_state.num_tokens already 8 tokens ahead of scheduler's
+    # num_output_tokens (e.g. async output thread appended while step was prepared).
+    runner = _make_runner(
+        [
+            ("dec_nonspec", 1000, 58, 1049),  # sched had num_output=50 -> 1049+1 == 1050!
+            ("dec_spec", 1000, 65, 1049),     # spec verify step -> NEVER partial prefill!
+            ("resumed_mid", 96000, 2500, 96000),  # genuine resumed prefill chunk!
+        ]
+    )
+    cached = SimpleNamespace(
+        req_ids=["dec_nonspec", "dec_spec", "resumed_mid"],
+        num_output_tokens=[50, 50, 2500],
+    )
+    sched = SimpleNamespace(
+        num_scheduled_tokens={"dec_nonspec": 1, "dec_spec": 8, "resumed_mid": 2048},
+        scheduled_spec_decode_tokens={"dec_spec": [-1] * 7},
+        scheduled_cached_reqs=cached,
+        scheduled_new_reqs=[],
+    )
+    partial = runner._get_partial_prefill_req_ids(
+        sched, ["dec_nonspec", "dec_spec", "resumed_mid"]
+    )
+    assert partial == {"resumed_mid"}
