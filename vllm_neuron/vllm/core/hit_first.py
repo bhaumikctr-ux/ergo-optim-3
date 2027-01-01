@@ -70,30 +70,71 @@ class CacheVersion:
                 self.attach(pool)
 
 
-def move_hit_blocks_to_mru(pool, hit_blocks_by_request: list) -> int:
-    """Move the free cached blocks of each hit path to the MRU end of the free queue.
+def _block_belongs_to_pool(block, pool) -> bool:
+    """True when ``block`` is owned by ``pool`` (never a foreign split-pool block)."""
+    blocks = getattr(pool, "blocks", None)
+    if blocks is not None:
+        bid = getattr(block, "block_id", -1)
+        if 0 <= bid < len(blocks):
+            return blocks[bid] is block
+        return False
+    return getattr(block, "pool", None) in (None, pool)
+
+
+def move_hit_blocks_to_mru(
+    pool,
+    hit_blocks_by_request: list,
+    group_pools=None,
+) -> int:
+    """Move the free cached blocks of each hit path to the MRU end of their owning free queue.
 
     ``hit_blocks_by_request``: for each request, its hit blocks as the coordinator
     returns them (one list per group), ordered so that the request evicted last
     comes first. Within a request the first block goes last, as vLLM frees a
-    request's blocks. A block shared by several requests is taken off the queue
-    once and ends where the first request in the list puts it. Eviction order only:
-    no block is held. Returns the number of blocks moved.
+    request's blocks. A block shared by several requests is taken off its pool's
+    queue once and ends where the first request in the list puts it.
+
+    Under ``VLLM_NEURON_KV_SPLIT_POOL=1`` different KV groups belong to distinct
+    ``BlockPool`` instances (global vs sliding). Passing ``group_pools`` (the
+    per-group ``BlockPool`` sequence from ``coordinator.single_type_managers``)
+    refreshes each pool on its own free queue; ``_block_belongs_to_pool`` also
+    guards against cross-pool splicing if a caller omits ``group_pools``.
+    Eviction order only: no block is held. Returns the number of blocks moved.
     """
-    queue = pool.free_block_queue
-    moved: dict[int, object] = {}
+    moved_by_pool: dict[int, tuple[object, dict[int, object]]] = {}
     for blocks_per_group in reversed(hit_blocks_by_request):
-        for group in blocks_per_group:
+        for gid, group in enumerate(blocks_per_group):
+            owner = (
+                group_pools[gid]
+                if (
+                    group_pools is not None
+                    and gid < len(group_pools)
+                    and group_pools[gid] is not None
+                )
+                else pool
+            )
+            if owner is None:
+                continue
+            key = id(owner)
+            entry = moved_by_pool.get(key)
             for block in reversed(group):
                 if (
                     block.ref_cnt == 0
                     and not block.is_null
-                    and getattr(block, "pool", None) in (None, pool)
+                    and _block_belongs_to_pool(block, owner)
                 ):
+                    if entry is None:
+                        entry = (owner, {})
+                        moved_by_pool[key] = entry
+                    moved = entry[1]
                     moved.pop(block.block_id, None)
                     moved[block.block_id] = block
-    if moved:
-        for block in moved.values():
-            queue.remove(block)
-        queue.append_n(list(moved.values()))
-    return len(moved)
+    total = 0
+    for owner, moved in moved_by_pool.values():
+        if moved:
+            queue = owner.free_block_queue
+            for block in moved.values():
+                queue.remove(block)
+            queue.append_n(list(moved.values()))
+            total += len(moved)
+    return total

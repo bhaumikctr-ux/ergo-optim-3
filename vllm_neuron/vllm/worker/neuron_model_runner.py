@@ -983,8 +983,11 @@ class NeuronModelRunner(
     _async_reorder_kwargs: dict | None = None
     _model_supports_async_reorder: bool | None = None
     _block_table_groups: "dict[int, _BlockTableGroupState] | None" = None
+    _block_table_row_groups: "dict[tuple[int, int], _BlockTableGroupState] | None" = None
     _constant_tensors: "dict[tuple, torch.Tensor] | None" = None
     _swa_groups: "dict[int, _SwaGroupState] | None" = None
+    _deferred_prefill_materialize: bool = False
+    _inflight_prefill_draft: "tuple[torch.Tensor, list[tuple[int, str, torch.Tensor]]] | None" = None
     # True from a save of the block tables to the device until the attention metadata of that
     # step is built. See _save_block_table_to_device.
     _block_tables_fresh: bool = False
@@ -3780,6 +3783,70 @@ class NeuronModelRunner(
         state.uploaded_device = device_table
         return device_table
 
+    def _block_table_rows_device_tensor(
+        self, group_id: int, buffer: Any, num_rows: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Remap and upload only the leading ``num_rows`` of a group's block table.
+
+        Used by prefill steps under ``VLLM_NEURON_SWA_TABLE_ON_DEMAND=1`` when
+        ``padded_num_reqs < max_num_seqs`` (e.g. ``1`` vs ``32``): avoids remapping
+        and transferring all ``max_num_seqs`` rows (``3 x 4.2 MB = 12.6 MB/rank``)
+        only to slice ``[:1]`` (``0.39 MB/rank``, ``32x`` smaller) immediately after.
+
+        Returns a pair of distinct device tensors ``(blk_table_tensor, full_blk_table_tensor)``
+        matching the exact dtype, shape, stride, and values of the full-table slice + clone.
+        """
+        if self._block_table_row_groups is None:
+            self._block_table_row_groups = {}
+        key = (group_id, num_rows)
+        state = self._block_table_row_groups.setdefault(key, _BlockTableGroupState())
+        raw_rows = self._raw_block_table(buffer)[:num_rows]
+        spec_cache = self._spec_prep_cache_on()
+        if not state.fits(raw_rows.shape, raw_rows.dtype):
+            state.reset(raw_rows)
+        elif state.uploaded_device is not None and np.array_equal(
+            state.uploaded_host, raw_rows
+        ):
+            device_table = state.uploaded_device
+            full_table = state.derived.get("full") if spec_cache else None
+            if full_table is None:
+                full_table = device_table.clone()
+                if spec_cache:
+                    state.derived["full"] = full_table
+            return device_table, full_table
+
+        slot = state.next_slot
+        state.next_slot = (slot + 1) % _BLOCK_TABLE_STAGE_DEPTH
+        stage, null_mask = state.stage[slot], state.null_mask[slot]
+        if spec_cache:
+            np.equal(raw_rows, NULL_BLOCK_ID, out=null_mask)
+            np.subtract(raw_rows, null_mask, out=stage)
+        else:
+            np.copyto(stage, raw_rows)
+            np.equal(stage, NULL_BLOCK_ID, out=null_mask)
+            np.copyto(stage, PAD_SLOT_ID, where=null_mask)
+
+        device_table = torch.from_numpy(stage).to(self.device)
+        if spec_cache:
+            held = state.uploaded_host
+            if (
+                held is not None
+                and held.shape == raw_rows.shape
+                and held.dtype == raw_rows.dtype
+            ):
+                np.copyto(held, raw_rows)
+            else:
+                state.uploaded_host = raw_rows.copy()
+            state.version = next(_UPLOAD_STAMPS)
+            state.derived = {}
+        else:
+            state.uploaded_host = raw_rows.copy()
+        state.uploaded_device = device_table
+        full_table = device_table.clone()
+        if spec_cache:
+            state.derived["full"] = full_table
+        return device_table, full_table
+
     def _save_block_table_to_device(self) -> None:
         """
         To avoid data dependencies that block async execution, we should store the
@@ -6316,12 +6383,15 @@ class NeuronModelRunner(
             block_size = spec.block_size
             blk_table = self.input_batch.block_table[kv_cache_group_id]
             # VLLM_NEURON_SWA_TABLE_ON_DEMAND: a sliding-window group without a device table.
-            # A decode step that reads only the window goes on without one; any other step
-            # uploads it here.
+            # A decode step that reads only the window goes on without one; a prefill step
+            # with fewer rows than max_num_seqs uploads only its leading ``padded_num_reqs``
+            # rows instead of the full table; any other step uploads the whole table here.
             window_only = False
+            sliced_prefill_table = False
             if envs.VLLM_NEURON_SWA_TABLE_ON_DEMAND and blk_table.block_table.gpu is None:
                 buffer = blk_table.block_table
-                table_width = self._raw_block_table(buffer).shape[1]
+                raw_table = self._raw_block_table(buffer)
+                table_width = raw_table.shape[1]
                 num_swa_blocks = self._compute_swa_num_blocks(
                     spec.sliding_window, block_size, padded_num_reqs
                 )
@@ -6338,17 +6408,27 @@ class NeuronModelRunner(
                     is_decode and num_swa_blocks < table_width and async_safe
                 )
                 if not window_only:
-                    buffer.gpu = self._block_table_device_tensor(
-                        kv_cache_group_id, buffer
-                    )
+                    if not is_decode and 0 < padded_num_reqs < raw_table.shape[0]:
+                        blk_table_tensor, full_blk_table_tensor = (
+                            self._block_table_rows_device_tensor(
+                                kv_cache_group_id, buffer, padded_num_reqs
+                            )
+                        )
+                        sliced_prefill_table = True
+                    else:
+                        buffer.gpu = self._block_table_device_tensor(
+                            kv_cache_group_id, buffer
+                        )
             # VLLM_NEURON_SPEC_PREP_CACHE: what is built from the device table of this group
             # lives as long as that upload (None: build it each step, as before).
             derived = (
                 self._derived_tensors(kv_cache_group_id, blk_table)
-                if envs.VLLM_NEURON_SPEC_PREP_CACHE
+                if envs.VLLM_NEURON_SPEC_PREP_CACHE and not sliced_prefill_table
                 else None
             )
-            if window_only:
+            if sliced_prefill_table:
+                pass
+            elif window_only:
                 # The graph takes the whole table as an input that nothing reads: a constant of
                 # its shape, one object per group. The window replaces blk_table_tensor below.
                 full_blk_table_tensor = self._cached_constant_tensor(
@@ -7993,6 +8073,10 @@ class NeuronModelRunner(
         async_output = self.async_execution_buffer.get("async_output")
         if async_output is not None:
             async_output.get_output()
+        pending_draft = getattr(self, "_inflight_prefill_draft", None)
+        if pending_draft is not None:
+            self._inflight_prefill_draft = None
+            self._reap_inflight_prefill_draft(pending_draft)
 
     def _drain_async_for_dspark_ring(self) -> None:
         """Drain both the in-flight target output AND the in-flight DSpark draft NEFF.
@@ -8233,6 +8317,7 @@ class NeuronModelRunner(
 
         if self.use_async_scheduling:
             self._async_output_materialized_this_step = False
+            self._deferred_prefill_materialize = False
 
         logger.debug("=== Starting NeuronModelRunner.execute_model ===")
         logger.debug("scheduler_output=%s", scheduler_output)
@@ -8324,6 +8409,16 @@ class NeuronModelRunner(
                         # because the reorder needs a non-spec step.
                         self._batch_composition_changed = False
                         self._transition_bonus_tensor = None
+                    elif self._can_defer_prefill_materialize(
+                        scheduler_output, prev_req_ids, curr_req_ids
+                    ):
+                        # Disjoint pure-prefill step reads only immutable prompt
+                        # tokens: submit its forward & draft NEFFs onto the NPU
+                        # first, then drain the previous step's async output in
+                        # sample_tokens() while this prefill executes on device.
+                        self._batch_composition_changed = True
+                        self._transition_bonus_tensor = None
+                        self._deferred_prefill_materialize = True
                     else:
                         self._materialize_pending_async_output(
                             "batch composition changed"
@@ -8492,50 +8587,56 @@ class NeuronModelRunner(
                 and not getattr(self, "_rows_use_async_draft_source", False)
                 and input_ids is original_input_ids
             )
-            if swap_declined and not (
-                self.supports_mm_inputs and not self._is_decode()
+            if (
+                swap_declined
+                and not self._deferred_prefill_materialize
+                and not (self.supports_mm_inputs and not self._is_decode())
             ):
                 # The swap rejected the buffered future (shape/dtype mismatch
                 # or no spec-decode match), so we need to use CPU-built
-                # input_ids. But those may be stale: the previous async step's
-                # sampled tokens may still be on-device futures, not yet
-                # written back into token_ids_cpu / req_state.output_token_ids.
-                # Materialize the pending async output, reconcile
-                # num_computed_tokens_cpu with real accepted-token count
-                # (the scheduler-provided value is optimistic), then rebuild
-                # inputs from the refreshed request state.
-                #
-                # Skip on multimodal prefill: input_ids were just built fresh
-                # from the scheduler output — no stale async state to reconcile.
-                if self._materialize_pending_async_output(
-                    "async future shape/dtype mismatch"
-                ):
-                    # Re-prep after materializing stale async output. The batch
-                    # composition is unchanged from the first _prepare_model_input
-                    # above (only token *values* were refreshed), so the cross-DP
-                    # padding decision is identical — reuse it instead of issuing
-                    # a SECOND _get_dp_padding all-reduce. A second host reduce
-                    # here breaks the per-step 1:1 host-reduce/EP-forward ratio and
-                    # desyncs the DP ranks' two collective streams, deadlocking
-                    # cross-DP EP under DI (one rank stuck in the host reduce while
-                    # peers are in the device EP collective).
-                    (
-                        input_ids,
-                        positions,
-                        logits_indices,
-                        attn_metadata,
-                        spec_decode_metadata,
-                        rotary_position_ids,
-                        mm_kwargs,
-                    ) = self._prepare_model_input(
-                        scheduler_output, reuse_dp_padding=True
-                    )
-
-                    # The re-prep above refreshes token *values* only where
-                    # this rank's write cursor reached; off-rank cursors lag.
+                # input_ids.
+                if self._async_output_materialized_this_step:
+                    # Already materialized before the first _prepare_model_input
+                    # (batch composition change or spec->non-spec transition), so
+                    # the first prep already saw fresh request state — skip the
+                    # duplicate _prepare_model_input and only run off-rank decode
+                    # token fixup (a no-op on prefill steps).
                     input_ids = self._apply_async_fallback_token_fixup(
                         input_ids, scheduler_output
                     )
+                elif self._materialize_pending_async_output(
+                    "async future shape/dtype mismatch"
+                ):
+                    if any(
+                        self._is_decode_row(r)
+                        for r in range(self.input_batch.num_reqs)
+                    ):
+                        # Re-prep after materializing stale async output. The batch
+                        # composition is unchanged from the first _prepare_model_input
+                        # above (only token *values* were refreshed), so the cross-DP
+                        # padding decision is identical — reuse it instead of issuing
+                        # a SECOND _get_dp_padding all-reduce. A second host reduce
+                        # here breaks the per-step 1:1 host-reduce/EP-forward ratio and
+                        # desyncs the DP ranks' two collective streams, deadlocking
+                        # cross-DP EP under DI (one rank stuck in the host reduce while
+                        # peers are in the device EP collective).
+                        (
+                            input_ids,
+                            positions,
+                            logits_indices,
+                            attn_metadata,
+                            spec_decode_metadata,
+                            rotary_position_ids,
+                            mm_kwargs,
+                        ) = self._prepare_model_input(
+                            scheduler_output, reuse_dp_padding=True
+                        )
+
+                        # The re-prep above refreshes token *values* only where
+                        # this rank's write cursor reached; off-rank cursors lag.
+                        input_ids = self._apply_async_fallback_token_fixup(
+                            input_ids, scheduler_output
+                        )
 
             # Populate spec_decode_metadata.draft_token_ids from the previous
             # step's draft NEFF output. The draft NEFF emits a separate
@@ -9049,6 +9150,18 @@ class NeuronModelRunner(
                     input_ids.shape[0],
                     self.input_batch.num_reqs,
                 )
+                # Drain any deferred previous-step async output BEFORE propose() can
+                # invoke rank-selective DSpark ring operations (free_slot / truncate /
+                # snapshot / restore), which do eager .to("cpu") only on owning ranks
+                # and would deadlock against the output thread's single waiter on the
+                # previous async execution. The target prefill forward NEFF is already
+                # queued on the NPU, so draining here still overlaps prior-step wait
+                # with this prefill's device execution.
+                if getattr(self, "_deferred_prefill_materialize", False):
+                    self._deferred_prefill_materialize = False
+                    self._materialize_pending_async_output(
+                        "deferred before draft propose"
+                    )
                 self._draft_token_ids = self._propose_draft_token_ids(
                     scheduler_output=scheduler_output,
                     sampled_token_ids=sampler_output.sampled_token_ids,
@@ -9067,15 +9180,24 @@ class NeuronModelRunner(
         # completes and is reaped via host readback; during a multi-request
         # prefill burst, keeping unwaited device views in the transition draft
         # cache pins one prefill hidden-state buffer per live request and
-        # exhausts HBM. Materializing the tiny [bs, K+1] draft output to CPU on
-        # prefill steps immediately reaps the draft NEFF and frees
-        # aux_hidden_states without affecting steady-state decode async overlap.
+        # exhausts HBM.
+        #
+        # With VLLM_NEURON_PREFILL_ASYNC_PIPELINE=0 (default), materialize the
+        # tiny [bs, K+1] draft output synchronously here. With =1, defer reaping
+        # to depth 2 (after the NEXT step has queued its forward & draft NEFFs
+        # on the NPU), eliminating the per-chunk host bubble while keeping at
+        # most two prefill aux_hidden_states buffers live in HBM.
+        deferred_prefill_draft_tensor: torch.Tensor | None = None
         if (
             self.use_async_scheduling
             and isinstance(self._draft_token_ids, torch.Tensor)
             and not self._is_decode_shaped(attn_metadata)
         ):
-            self._prefill_draft_tokens_cpu = self._draft_token_ids.cpu()
+            if envs.VLLM_NEURON_PREFILL_ASYNC_PIPELINE:
+                self._prefill_draft_tokens_cpu = None
+                deferred_prefill_draft_tensor = self._draft_token_ids
+            else:
+                self._prefill_draft_tokens_cpu = self._draft_token_ids.cpu()
         else:
             self._prefill_draft_tokens_cpu = None
 
@@ -9148,6 +9270,35 @@ class NeuronModelRunner(
                 async_draft_conf if isinstance(async_draft_conf, torch.Tensor) else None
             ),
         )
+        # Drain deferred prefill materialize now that this step's forward and
+        # draft NEFFs are queued on the NPU (overlaps previous-step wait with
+        # this prefill's device run, and guarantees prev output is materialized
+        # before async_execution_buffer["async_output"] is overwritten below).
+        if getattr(self, "_deferred_prefill_materialize", False):
+            self._deferred_prefill_materialize = False
+            self._materialize_pending_async_output("deferred after prefill forward")
+        # Depth-2 reap of the prior step's deferred prefill draft tensor (if
+        # any), AFTER this step has queued its work on the NPU.
+        prev_prefill_draft = getattr(self, "_inflight_prefill_draft", None)
+        if deferred_prefill_draft_tensor is not None:
+            curr_row_refs: list[tuple[int, str, torch.Tensor]] = []
+            cache = getattr(self, "_async_spec_transition_full_draft_cache", None)
+            if cache:
+                partial_ids = getattr(self, "_async_partial_prefill_req_ids", ())
+                for row_i, rid in enumerate(req_ids_output_copy):
+                    if rid in partial_ids:
+                        continue
+                    cached = cache.get(rid)
+                    if isinstance(cached, torch.Tensor) and cached.device.type != "cpu":
+                        curr_row_refs.append((row_i, rid, cached))
+            self._inflight_prefill_draft = (
+                deferred_prefill_draft_tensor,
+                curr_row_refs,
+            )
+        else:
+            self._inflight_prefill_draft = None
+        if prev_prefill_draft is not None:
+            self._reap_inflight_prefill_draft(prev_prefill_draft)
         # Bound in-flight partial-prefill device outputs (e.g. 80 MiB DSpark
         # aux_hidden_states per chunk) to depth 2 across all ranks: drain chunk
         # k-1 AFTER submitting chunk k so the NPU stays saturated without
@@ -9161,6 +9312,101 @@ class NeuronModelRunner(
             prev_partial.get_output()
         self.async_execution_buffer["async_output"] = async_output
         return async_output
+
+    def _can_defer_prefill_materialize(
+        self,
+        scheduler_output: "SchedulerOutput",
+        prev_req_ids: frozenset[str] | None,
+        curr_req_ids: frozenset[str],
+    ) -> bool:
+        """True when a batch-composition-change step is a disjoint pure-prompt prefill.
+
+        Such a step reads only immutable prompt tokens and has zero data dependency on
+        the previous step's sampled outputs, so materializing the previous step can wait
+        until after this step's target forward has been queued on the NPU and before
+        draft proposal.
+        """
+        if not envs.VLLM_NEURON_PREFILL_ASYNC_PIPELINE:
+            return False
+        if (
+            not self.use_async_scheduling
+            or not curr_req_ids
+            or prev_req_ids is None
+            or not curr_req_ids.isdisjoint(prev_req_ids)
+        ):
+            return False
+        if (
+            getattr(self, "supports_mm_inputs", False)
+            or getattr(self, "mm_encoder_only", False)
+            or getattr(self, "is_pooling_model", False)
+            or getattr(scheduler_output, "scheduled_spec_decode_tokens", None)
+            or int(getattr(scheduler_output, "total_num_scheduled_tokens", 0) or 0) <= 0
+        ):
+            return False
+        cached_reqs = getattr(scheduler_output, "scheduled_cached_reqs", None)
+        if cached_reqs is not None and getattr(cached_reqs, "resumed_req_ids", None):
+            return False
+
+        new_reqs_by_id = {
+            r.req_id: r
+            for r in (getattr(scheduler_output, "scheduled_new_reqs", None) or ())
+        }
+        cached_by_id: dict[str, tuple[int, int]] = {}
+        if cached_reqs is not None:
+            c_ids = getattr(cached_reqs, "req_ids", None) or ()
+            c_comp = getattr(cached_reqs, "num_computed_tokens", None) or ()
+            c_out = getattr(cached_reqs, "num_output_tokens", None) or ()
+            for idx, rid in enumerate(c_ids):
+                comp = int(c_comp[idx]) if idx < len(c_comp) else -1
+                nout = int(c_out[idx]) if idx < len(c_out) else -1
+                cached_by_id[rid] = (comp, nout)
+
+        num_sched_map = scheduler_output.num_scheduled_tokens
+        for rid in curr_req_ids:
+            n_sched = int(num_sched_map.get(rid, 0))
+            if n_sched <= 0:
+                return False
+            new_req = new_reqs_by_id.get(rid)
+            if new_req is not None:
+                prompt_ids = getattr(new_req, "prompt_token_ids", None)
+                if prompt_ids is None:
+                    return False
+                init_comp = int(getattr(new_req, "num_computed_tokens", 0) or 0)
+                if init_comp + n_sched > len(prompt_ids):
+                    return False
+                continue
+            cached_info = cached_by_id.get(rid)
+            req_state = self.requests.get(rid) if hasattr(self, "requests") else None
+            if cached_info is None or req_state is None:
+                return False
+            comp, nout = cached_info
+            if comp < 0 or nout != 0 or req_state.output_token_ids:
+                return False
+            if comp + n_sched > int(req_state.num_prompt_tokens):
+                return False
+        return True
+
+    def _reap_inflight_prefill_draft(
+        self,
+        pending: "tuple[torch.Tensor, list[tuple[int, str, torch.Tensor]]]",
+    ) -> None:
+        """Materialize a prior step's deferred prefill draft tensor to CPU.
+
+        Reaps the prior draft NEFF (releasing its ``aux_hidden_states`` HBM) and
+        replaces any still-live matching device views in
+        ``_async_spec_transition_full_draft_cache`` with tiny CPU slices.
+        """
+        draft_tensor, row_refs = pending
+        draft_cpu = _reinterpret_uint32_as_int32(draft_tensor.cpu(), torch.int32)
+        if not row_refs:
+            return
+        cache = getattr(self, "_async_spec_transition_full_draft_cache", None)
+        if not cache:
+            return
+        n_rows = draft_cpu.shape[0]
+        for row_i, rid, row_ref in row_refs:
+            if row_i < n_rows and cache.get(rid) is row_ref:
+                cache[rid] = draft_cpu[row_i].detach()
 
     @staticmethod
     def _is_decode_shaped(attn_metadata: dict | None) -> bool:
@@ -9857,8 +10103,15 @@ class NeuronModelRunner(
 
         n_rows = min(len(req_ids_output_copy), full_draft_tokens.shape[0])
 
+        skip_partial = (
+            getattr(self, "_async_partial_prefill_req_ids", ())
+            if envs.VLLM_NEURON_PREFILL_ASYNC_PIPELINE
+            else ()
+        )
         for i in range(n_rows):
             req_id = req_ids_output_copy[i]
+            if req_id in skip_partial:
+                continue
             self._async_spec_transition_full_draft_cache[req_id] = full_draft_tokens[
                 i
             ].detach()
@@ -12210,7 +12463,13 @@ class NeuronModelRunner(
                 req_id = snapshot_req_ids[sample_idx]
                 req_idx = self.input_batch.req_id_to_index.get(req_id)
                 if req_idx is None:
-                    # Request was removed from the batch (finished).
+                    # Request is absent from the active InputBatch: if it was only
+                    # temporarily unscheduled (e.g. an interleaved prefill step),
+                    # it remains in self.requests and still needs its sampled
+                    # tokens recorded before being re-added on a later step.
+                    # Finished requests were already popped from self.requests.
+                    if req_id in self.requests:
+                        self.requests[req_id].output_token_ids.extend(tokens)
                     continue
             else:
                 req_idx = sample_idx

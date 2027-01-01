@@ -822,6 +822,8 @@ def _make_full_step_runner(async_spec: bool):
             self.scratch_slot = SLOTS
             self._slot_of = {}
             self._free_slots = list(range(SLOTS))
+            self._prefix_cache_on = False
+            self._async_drain_fn = None
             self._ring_slots_cache = None
             self.seen_draft_kwargs = None
             self.model = SimpleNamespace(model=SimpleNamespace(free_slot=lambda slot: None))
@@ -1034,3 +1036,207 @@ def test_stale_sampling_params_cache_fails_comparison(monkeypatch):
     )
     a2, b2 = run_both(sm2)
     assert not torch.equal(a2, b2), "planted stale sampling_params cache was not detected"
+
+
+def test_execute_model_skips_duplicate_prepare_after_composition_materialize(monkeypatch):
+    """When batch composition changed and _materialize_pending_async_output already ran
+    before the first _prepare_model_input, swap_declined must NOT re-run
+    _prepare_model_input a second time (and must still run off-rank token fixup).
+    """
+    from contextlib import nullcontext
+    from unittest.mock import MagicMock
+
+    runner = object.__new__(nmr.NeuronModelRunner)
+    runner.model = object()
+    runner.execute_model_state = None
+    runner.device = torch.device("cpu")
+    runner.use_async_scheduling = True
+    runner.supports_mm_inputs = False
+    runner.encoder_neuron_config = None
+    runner.mm_encoder_only = False
+    runner.speculative_config = None
+    runner.is_eagle3_spec = False
+    runner.is_dflash_spec = False
+    runner._model_supports_async_reorder = False
+    runner.on_device_sampling = False
+    runner.vllm_config = SimpleNamespace()
+    runner.async_execution_buffer = {
+        "prev_req_ids_ordered": ["r_prev"],
+        "futures_sampled_token_ids": torch.tensor([99], dtype=torch.int32),
+        "async_output": SimpleNamespace(
+            is_all_partial_prefill=lambda: False,
+            get_output=lambda: None,
+            model_runner_output=SimpleNamespace(
+                req_ids=["r_prev"], sampled_token_ids=[[99]]
+            ),
+        ),
+    }
+    runner._pure_producer = False
+    runner._async_output_materialized_this_step = False
+    runner._batch_composition_changed = False
+    runner._transition_bonus_tensor = None
+    runner._sync_fallback_steps = 0
+    runner._async_steps = 0
+    runner.input_batch = SimpleNamespace(
+        req_ids=["r_new"], num_reqs=1
+    )
+    runner._batch_mutation_lock = lambda: nullcontext()
+    runner._update_states = lambda so: None
+    runner._register_requests_for_replacement = lambda so: None
+    runner._drop_transition_spec_decode_if_cache_incomplete = lambda so: None
+    runner._get_grammar_bitmask = lambda so: None
+    runner._raise_if_structured_outputs_disabled = lambda bm: None
+    runner._build_noop_logit_mask = lambda n, d: None
+    runner._pad_logit_mask_for_decode = lambda m, t: m
+    runner._kv_cache_dump_context = lambda: nullcontext()
+    runner.maybe_get_kv_connector_output = lambda so: nullcontext(None)
+    runner._is_decode = lambda: False
+    runner._is_decode_row = lambda row: False
+    runner._apply_grammar_bitmask_cpu = lambda t, m: t
+
+    prep_calls = []
+    fixup_calls = []
+
+    def fake_prepare(so, reuse_dp_padding=False):
+        prep_calls.append(reuse_dp_padding)
+        return (
+            torch.tensor([1, 2, 3, 4], dtype=torch.int32),
+            torch.tensor([0, 1, 2, 3], dtype=torch.int32),
+            torch.tensor([3], dtype=torch.int64),
+            {},
+            None,
+            None,
+            None,
+        )
+
+    def fake_fixup(ids, so):
+        fixup_calls.append(ids.shape[0])
+        return ids
+
+    runner._prepare_model_input = fake_prepare
+    runner._apply_async_fallback_token_fixup = fake_fixup
+    runner._execute_model_forward = lambda *a, **k: (torch.zeros(1), None, None)
+
+    monkeypatch.setattr(nmr, "has_kv_transfer_group", lambda: False)
+    monkeypatch.setattr(nmr, "set_forward_context", lambda *a, **k: nullcontext())
+    monkeypatch.setattr(
+        nmr.neuron_offloading_connector.READBACK_GATE,
+        "note_graph_submit",
+        MagicMock(),
+    )
+
+    so = SimpleNamespace(
+        num_scheduled_tokens={"r_new": 4},
+        num_scheduled_tokens_padded={"r_new": 4},
+        scheduled_spec_decode_tokens={},
+        scheduled_new_reqs=[],
+        scheduled_cached_reqs=SimpleNamespace(req_ids=[], resumed_req_ids=[]),
+        total_num_scheduled_tokens=4,
+    )
+    runner.execute_model(so)
+    assert prep_calls == [False], f"expected 1 _prepare_model_input call, got {prep_calls}"
+    assert fixup_calls == [4]
+
+
+def test_execute_model_async_reorder_pure_prefill_drains_without_reprep(monkeypatch):
+    """Under _use_async_reorder(), a pure-prefill step following a decode step skips
+    the pre-_update_states materialize. The swap_declined fallback must still drain
+    the pending prior decode output (preventing stale tokens on the next decode) while
+    skipping the redundant second _prepare_model_input().
+    """
+    from contextlib import nullcontext
+    from unittest.mock import MagicMock
+
+    runner = object.__new__(nmr.NeuronModelRunner)
+    runner.model = object()
+    runner.execute_model_state = None
+    runner.device = torch.device("cpu")
+    runner.use_async_scheduling = True
+    runner.supports_mm_inputs = False
+    runner.encoder_neuron_config = None
+    runner.mm_encoder_only = False
+    runner.speculative_config = None
+    runner.is_eagle3_spec = False
+    runner.is_dflash_spec = False
+    runner._model_supports_async_reorder = True
+    runner.on_device_sampling = False
+    runner.vllm_config = SimpleNamespace()
+    drained = []
+    runner.async_execution_buffer = {
+        "prev_req_ids_ordered": ["r_prev"],
+        "futures_sampled_token_ids": torch.tensor([99], dtype=torch.int32),
+        "async_output": SimpleNamespace(
+            is_all_partial_prefill=lambda: False,
+            get_output=lambda: drained.append("out_t_minus_1"),
+            model_runner_output=SimpleNamespace(
+                req_ids=["r_prev"], sampled_token_ids=[[99]]
+            ),
+        ),
+    }
+    runner._pure_producer = False
+    runner._async_output_materialized_this_step = False
+    runner._batch_composition_changed = False
+    runner._transition_bonus_tensor = None
+    runner._sync_fallback_steps = 0
+    runner._async_steps = 0
+    runner.input_batch = SimpleNamespace(
+        req_ids=["r_new"], num_reqs=1
+    )
+    runner._batch_mutation_lock = lambda: nullcontext()
+    runner._update_states = lambda so: None
+    runner._register_requests_for_replacement = lambda so: None
+    runner._drop_transition_spec_decode_if_cache_incomplete = lambda so: None
+    runner._get_grammar_bitmask = lambda so: None
+    runner._raise_if_structured_outputs_disabled = lambda bm: None
+    runner._build_noop_logit_mask = lambda n, d: None
+    runner._pad_logit_mask_for_decode = lambda m, t: m
+    runner._kv_cache_dump_context = lambda: nullcontext()
+    runner.maybe_get_kv_connector_output = lambda so: nullcontext(None)
+    runner._is_decode = lambda: False
+    runner._is_decode_shaped = lambda attn: False
+    runner._is_decode_row = lambda row: False
+    runner._apply_grammar_bitmask_cpu = lambda t, m: t
+
+    prep_calls = []
+    fixup_calls = []
+
+    def fake_prepare(so, reuse_dp_padding=False):
+        prep_calls.append(reuse_dp_padding)
+        return (
+            torch.tensor([1, 2, 3, 4], dtype=torch.int32),
+            torch.tensor([0, 1, 2, 3], dtype=torch.int32),
+            torch.tensor([3], dtype=torch.int64),
+            {},
+            None,
+            None,
+            None,
+        )
+
+    def fake_fixup(ids, so):
+        fixup_calls.append(ids.shape[0])
+        return ids
+
+    runner._prepare_model_input = fake_prepare
+    runner._apply_async_fallback_token_fixup = fake_fixup
+    runner._execute_model_forward = lambda *a, **k: (torch.zeros(1), None, None)
+
+    monkeypatch.setattr(nmr, "has_kv_transfer_group", lambda: False)
+    monkeypatch.setattr(nmr, "set_forward_context", lambda *a, **k: nullcontext())
+    monkeypatch.setattr(
+        nmr.neuron_offloading_connector.READBACK_GATE,
+        "note_graph_submit",
+        MagicMock(),
+    )
+
+    so = SimpleNamespace(
+        num_scheduled_tokens={"r_new": 4},
+        num_scheduled_tokens_padded={"r_new": 4},
+        scheduled_spec_decode_tokens={},
+        scheduled_new_reqs=[],
+        scheduled_cached_reqs=SimpleNamespace(req_ids=[], resumed_req_ids=[]),
+        total_num_scheduled_tokens=4,
+    )
+    runner.execute_model(so)
+    assert drained == ["out_t_minus_1"], f"expected prior decode output to drain, got {drained}"
+    assert prep_calls == [False], f"expected 1 _prepare_model_input call, got {prep_calls}"
+    assert fixup_calls == [], f"pure prefill should not invoke decode fixup, got {fixup_calls}"

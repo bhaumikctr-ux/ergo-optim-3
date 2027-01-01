@@ -365,8 +365,9 @@ class DSparkProposer(DFlashProposer):
         self._async_drain_fn = fn
 
     def _drain_async(self) -> None:
-        if self._async_drain_fn is not None:
-            self._async_drain_fn()
+        fn = getattr(self, "_async_drain_fn", None)
+        if fn is not None:
+            fn()
 
     def _ring_groups(self) -> int:
         base = getattr(self.model, "_orig_mod", self.model) if self.model is not None else None

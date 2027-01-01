@@ -285,7 +285,7 @@ def init_runner(monkeypatch):
     runner.bound = {}
     runner.model = SimpleNamespace(bind_kv_cache=runner.bound.update)
     # The block tables are not under test.
-    monkeypatch.setattr(nmr, "InputBatch", lambda **kwargs: None)
+    monkeypatch.setattr(nmr, "make_input_batch", lambda *args, **kwargs: None)
     return runner
 
 

@@ -487,3 +487,54 @@ def test_state_of_an_aborted_waiting_request_is_dropped(model_dir):
     s.finish_requests(["R", "S"], RequestStatus.FINISHED_ABORTED)
     for table in (s._skip_needs, s._arrival, s._hit_memo):
         assert "R" not in table and "S" not in table, table
+
+
+def test_move_hit_blocks_to_mru_split_pool_no_cross_pool_corruption():
+    """With two distinct BlockPools (global + sliding), move_hit_blocks_to_mru must:
+    1. Refresh each pool on its own free_block_queue when group_pools is passed.
+    2. Never splice sliding-pool blocks into global_pool's free_block_queue even if
+       group_pools is omitted (defensive ownership guard).
+    """
+    from vllm.v1.core.block_pool import BlockPool
+    from vllm_neuron.vllm.core.hit_first import move_hit_blocks_to_mru
+
+    global_pool = BlockPool(num_gpu_blocks=16, enable_caching=True, hash_block_size=16)
+    sliding_pool = BlockPool(num_gpu_blocks=12, enable_caching=True, hash_block_size=16)
+
+    def _queue_ids(pool):
+        return [b.block_id for b in pool.free_block_queue.get_all_free_blocks()]
+
+    def _queue_objs(pool):
+        return list(pool.free_block_queue.get_all_free_blocks())
+
+    g_before = _queue_ids(global_pool)
+    s_before = _queue_ids(sliding_pool)
+    # Pick cached-style free blocks (ref_cnt == 0, non-null) from both pools.
+    g_hits = [global_pool.blocks[2], global_pool.blocks[3]]
+    s_hits = [sliding_pool.blocks[1], sliding_pool.blocks[2]]  # note overlapping block_id=2!
+
+    # 1) Calling WITHOUT group_pools must only touch global_pool and leave sliding_pool intact.
+    moved_single = move_hit_blocks_to_mru(global_pool, [[s_hits, g_hits]])
+    assert moved_single == 2
+    assert global_pool.free_block_queue.num_free_blocks == len(g_before)
+    assert sliding_pool.free_block_queue.num_free_blocks == len(s_before)
+    assert all(b is global_pool.blocks[b.block_id] for b in _queue_objs(global_pool))
+    assert all(b is sliding_pool.blocks[b.block_id] for b in _queue_objs(sliding_pool))
+    assert _queue_ids(sliding_pool) == s_before
+    assert _queue_ids(global_pool)[-2:] == [3, 2]
+
+    # 2) Calling WITH group_pools refreshes BOTH pools cleanly on their own free queues.
+    moved_both = move_hit_blocks_to_mru(
+        global_pool,
+        [[s_hits, g_hits]],
+        group_pools=[sliding_pool, global_pool],
+    )
+    assert moved_both == 4
+    assert global_pool.free_block_queue.num_free_blocks == len(g_before)
+    assert sliding_pool.free_block_queue.num_free_blocks == len(s_before)
+    assert len(_queue_objs(global_pool)) == len(g_before)
+    assert len(_queue_objs(sliding_pool)) == len(s_before)
+    assert all(b is global_pool.blocks[b.block_id] for b in _queue_objs(global_pool))
+    assert all(b is sliding_pool.blocks[b.block_id] for b in _queue_objs(sliding_pool))
+    assert _queue_ids(sliding_pool)[-2:] == [2, 1]
+    assert _queue_ids(global_pool)[-2:] == [3, 2]

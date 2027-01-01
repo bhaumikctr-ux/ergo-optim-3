@@ -98,8 +98,10 @@ logger = init_logger(__name__)
 
 ENV_SPLIT_POOL = "VLLM_NEURON_KV_SPLIT_POOL"
 ENV_SLIDING_BLOCKS = "VLLM_NEURON_KV_SPLIT_SLIDING_BLOCKS"
+ENV_SLIDING_AUTO_FRAC = "VLLM_NEURON_KV_SPLIT_SLIDING_AUTO_FRAC"
 ENV_CONCURRENT_PREFILLS = "VLLM_NEURON_KV_SPLIT_CONCURRENT_PREFILLS"
 DEFAULT_SLIDING_BLOCKS = 4600
+_AUTO_MIN_GLOBAL_FLOOR = 8192
 
 _TRUE = {"1", "true", "yes", "on"}
 _PATCH_MARK = "_vllm_neuron_split_kv_pool"
@@ -108,6 +110,26 @@ _PATCH_MARK = "_vllm_neuron_split_kv_pool"
 def split_pool_enabled() -> bool:
     """True when ``VLLM_NEURON_KV_SPLIT_POOL`` asks for the split pool."""
     return os.environ.get(ENV_SPLIT_POOL, "0").strip().lower() in _TRUE
+
+
+def requested_sliding_auto_frac() -> float:
+    """Opt-in fraction of total stock blocks to allocate to the sliding pool (default 0.0: off)."""
+    import math
+
+    raw = os.environ.get(ENV_SLIDING_AUTO_FRAC)
+    if raw is None or not raw.strip():
+        return 0.0
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"{ENV_SLIDING_AUTO_FRAC}={raw!r} is not a float"
+        ) from exc
+    if not math.isfinite(value) or value < 0.0 or value >= 0.9:
+        raise ValueError(
+            f"{ENV_SLIDING_AUTO_FRAC}={value} must be in [0.0, 0.9)"
+        )
+    return value
 
 
 def requested_sliding_blocks() -> int:
@@ -122,6 +144,34 @@ def requested_sliding_blocks() -> int:
     if value < 2:
         raise ValueError(f"{ENV_SLIDING_BLOCKS}={value} must be at least 2")
     return value
+
+
+def resolve_sliding_blocks(vllm_config: "VllmConfig", stock) -> int:
+    """Resolve ``S`` for ``stock`` honoring explicit ``VLLM_NEURON_KV_SPLIT_SLIDING_BLOCKS``
+    first, then opt-in ``VLLM_NEURON_KV_SPLIT_SLIDING_AUTO_FRAC``, else ``DEFAULT_SLIDING_BLOCKS``."""
+    raw_explicit = os.environ.get(ENV_SLIDING_BLOCKS)
+    if raw_explicit is not None and raw_explicit.strip():
+        return requested_sliding_blocks()
+    frac = requested_sliding_auto_frac()
+    if frac <= 0.0:
+        return DEFAULT_SLIDING_BLOCKS
+    total = int(stock.num_blocks)
+    specs = [_spec_of(g) for g in stock.kv_cache_groups]
+    sliding_specs = [s for s in specs if is_sliding_spec(s)]
+    max_seqs = int(vllm_config.scheduler_config.max_num_seqs)
+    in_flight = int(vllm_config.max_in_flight_tokens)
+    rule = (
+        sliding_blocks_rule(sliding_specs, in_flight, max_seqs, _concurrent_prefills())
+        if sliding_specs
+        else DEFAULT_SLIDING_BLOCKS
+    )
+    target = int(round(total * frac))
+    # Keep at least min(8192, total // 2) global blocks so auto-sizing never starves global KV
+    # on either small FP8 budgets or large MXFP4 budgets.
+    min_global = max(2, min(_AUTO_MIN_GLOBAL_FLOOR, total // 2))
+    max_sliding = max(2, total - min_global)
+    floor_sliding = min(max_sliding, max(DEFAULT_SLIDING_BLOCKS, rule))
+    return max(2, min(max_sliding, max(floor_sliding, target)))
 
 
 def _concurrent_prefills() -> int:
@@ -337,6 +387,7 @@ def validate_split_pool_config(vllm_config: "VllmConfig") -> None:
             f"config, or unset the flag. (DSpark runs with it when {dspark_stack.ENV}=1.)"
         )
     requested_sliding_blocks()
+    requested_sliding_auto_frac()
     _concurrent_prefills()
 
 
@@ -626,8 +677,15 @@ def split_kv_cache_configs(
 ) -> list:
     """Split every worker config of ``get_kv_cache_configs``; log the capacity once."""
     validate_split_pool_config(vllm_config)
-    s_blocks = requested_sliding_blocks() if sliding_blocks is None else sliding_blocks
-    out = [split_kv_cache_config(c, s_blocks) for c in configs]
+    out = [
+        split_kv_cache_config(
+            c,
+            resolve_sliding_blocks(vllm_config, c)
+            if sliding_blocks is None
+            else sliding_blocks,
+        )
+        for c in configs
+    ]
     if out:
         _check_pools_fit(vllm_config, out[0])
         _log_capacity(vllm_config, configs[0], out[0])

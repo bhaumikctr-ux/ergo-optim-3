@@ -101,6 +101,17 @@ if TYPE_CHECKING:
     # on the device (then this switch does nothing). Default 0: upload on every change.
     # See NeuronModelRunner._swa_table_on_demand.
     VLLM_NEURON_SWA_TABLE_ON_DEMAND: bool = False
+    # Pipeline host async work across prefill steps: (1) on disjoint pure-prefill steps,
+    # defer materializing the previous step's async output until after this prefill's
+    # target forward is queued on the NPU and before draft proposal; (2) reap prefill
+    # draft tensors at depth 2 after the next step submits instead of syncing .cpu()
+    # inside sample_tokens().
+    # Host only (no graph or compile-cache changes). Default 0: synchronous behavior.
+    VLLM_NEURON_PREFILL_ASYNC_PIPELINE: bool = False
+    # Opt-in fractional auto-sizing for the sliding-window pool under VLLM_NEURON_KV_SPLIT_POOL=1
+    # when VLLM_NEURON_KV_SPLIT_SLIDING_BLOCKS is unset (e.g. 0.35 -> ~19K sliding / ~32K global
+    # on MXFP4). Clamped above sliding_blocks_rule() and below total - min_global. Default 0: off.
+    VLLM_NEURON_KV_SPLIT_SLIDING_AUTO_FRAC: float = 0.0
     # The scheduler hands the runner the output tail of a request it does not hold, not a
     # copy of the whole prompt and output. Default 0: the full copy. See
     # NeuronScheduler._make_cached_request_data.
@@ -661,6 +672,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Whole block table of a sliding-window group only for a step that reads it; 0 uploads each change.
     "VLLM_NEURON_SWA_TABLE_ON_DEMAND": lambda: optional_perf_bool(
         "VLLM_NEURON_SWA_TABLE_ON_DEMAND", False
+    ),
+    # Defer disjoint prefill materialize and depth-2 reap prefill draft tensors; 0 is stock.
+    "VLLM_NEURON_PREFILL_ASYNC_PIPELINE": lambda: optional_perf_bool(
+        "VLLM_NEURON_PREFILL_ASYNC_PIPELINE", False
+    ),
+    # Opt-in auto-sizing fraction for split KV sliding pool when SLIDING_BLOCKS is unset; 0 is off.
+    "VLLM_NEURON_KV_SPLIT_SLIDING_AUTO_FRAC": lambda: _optional_perf_float_default(
+        "VLLM_NEURON_KV_SPLIT_SLIDING_AUTO_FRAC", 0.0
     ),
     # Reuse of the device tensors that did not change in verify-step preparation; 0 rebuilds.
     "VLLM_NEURON_SPEC_PREP_CACHE": lambda: optional_perf_bool(
