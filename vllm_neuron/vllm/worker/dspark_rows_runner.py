@@ -382,6 +382,15 @@ class DSparkRowsRunnerMixin:
             if slot_needed_lens is not None
             else None
         )
+        tiered_cfg = (
+            (
+                dspark_rows.verify_tiered_chunk_size(),
+                dspark_rows.verify_tiered_min_ctx(),
+                dspark_rows.verify_tiered_min_blocks(),
+            )
+            if tier_ranks is not None
+            else None
+        )
         key = (
             group_id,
             str(device),
@@ -393,6 +402,7 @@ class DSparkRowsRunnerMixin:
             layout.num_draft.tobytes(),
             tier_ranks,
             ctx_bucket if tier_ranks is not None else None,
+            tiered_cfg,
         )
         entry = store.get(key)
         if entry is None:

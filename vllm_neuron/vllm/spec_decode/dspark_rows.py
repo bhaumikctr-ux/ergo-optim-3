@@ -761,31 +761,114 @@ def validate_config(vllm_config) -> bool:
 
 # Maximum active query tokens per request supported by nkilib attention_block_tkg.
 VERIFY_BLOCK_MAX_S = 8
-# Request-block chunk width for length-stratified tiered global DCP verify (matches dcp_row_chunks).
+# Default request-block chunk width for length-stratified tiered global DCP verify (matches dcp_row_chunks).
 TIERED_CHUNK_SIZE = 8
+# Default minimum context bucket for tiered global DCP verify.
+TIERED_MIN_CTX = 131072
 # Coarse sequence-length tier boundaries (global tokens) for stable block-sort caching.
 TIERED_BOUNDARIES = (0, 65536, 131072, 262144)
 
 
+def verify_tiered_chunk_size(environ=None) -> int:
+    """Chunk width (in request blocks) for ``VLLM_NEURON_ERGO_VERIFY_BLOCK_TIERED=1``.
+
+    Controlled by ``VLLM_NEURON_ERGO_VERIFY_TIERED_CHUNK_SIZE`` (default ``8``; allowed ``4`` or ``8``).
+    Setting ``4`` enables 4-block tiering on ``B=12`` (3x4) and ``B=16`` (4x4), isolating a small
+    number of >262K requests without forcing an entire 8-request half-batch onto 524K reads.
+    """
+    env = os.environ if environ is None else environ
+    raw = str(env.get("VLLM_NEURON_ERGO_VERIFY_TIERED_CHUNK_SIZE", str(TIERED_CHUNK_SIZE))).strip()
+    if not raw:
+        return TIERED_CHUNK_SIZE
+    try:
+        val = int(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"VLLM_NEURON_ERGO_VERIFY_TIERED_CHUNK_SIZE must be 4 or 8, got {raw!r}"
+        ) from exc
+    if val not in (4, 8):
+        raise ValueError(
+            f"VLLM_NEURON_ERGO_VERIFY_TIERED_CHUNK_SIZE must be 4 or 8, got {val}"
+        )
+    return val
+
+
+def verify_tiered_min_ctx(environ=None) -> int:
+    """Minimum ``ctx_bucket`` that compiles tiered profiles (default ``131072``).
+
+    Controlled by ``VLLM_NEURON_ERGO_VERIFY_TIERED_MIN_CTX``. Setting ``524288`` restricts
+    multi-profile tiered compilation to 524K targets only, avoiding NEFF HBM expansion on
+    smaller 65K/262K targets.
+    """
+    env = os.environ if environ is None else environ
+    raw = str(env.get("VLLM_NEURON_ERGO_VERIFY_TIERED_MIN_CTX", str(TIERED_MIN_CTX))).strip()
+    if not raw:
+        return TIERED_MIN_CTX
+    try:
+        val = int(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"VLLM_NEURON_ERGO_VERIFY_TIERED_MIN_CTX must be a non-negative integer, got {raw!r}"
+        ) from exc
+    if val < 0:
+        raise ValueError(
+            f"VLLM_NEURON_ERGO_VERIFY_TIERED_MIN_CTX must be >= 0, got {val}"
+        )
+    return val
+
+
+def verify_tiered_min_blocks(environ=None) -> int:
+    """Minimum ``num_blocks`` that compiles tiered profiles (default ``0`` -> ``2 * chunk_size``).
+
+    Controlled by ``VLLM_NEURON_ERGO_VERIFY_TIERED_MIN_BLOCKS``. Setting ``12`` with
+    ``CHUNK_SIZE=4`` applies tiered profiles to ``B=12`` and ``B=16`` while keeping ``B=8``
+    as a single untiered NEFF to save HBM.
+    """
+    env = os.environ if environ is None else environ
+    raw = str(env.get("VLLM_NEURON_ERGO_VERIFY_TIERED_MIN_BLOCKS", "0")).strip()
+    if not raw:
+        return 0
+    try:
+        val = int(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"VLLM_NEURON_ERGO_VERIFY_TIERED_MIN_BLOCKS must be a non-negative integer, got {raw!r}"
+        ) from exc
+    if val < 0:
+        raise ValueError(
+            f"VLLM_NEURON_ERGO_VERIFY_TIERED_MIN_BLOCKS must be >= 0, got {val}"
+        )
+    return val
+
+
 def tiered_profiles_for_bucket(
-    num_blocks: int, ctx_bucket: int
+    num_blocks: int,
+    ctx_bucket: int,
+    *,
+    chunk_size: int | None = None,
+    min_ctx: int | None = None,
+    min_blocks: int | None = None,
 ) -> tuple[tuple[int, ...], ...]:
     """Return the small static menu of per-chunk global context-width profiles for
     ``(num_blocks, ctx_bucket)`` under ``VLLM_NEURON_ERGO_VERIFY_BLOCK_TIERED=1``.
 
-    Only applies when ``num_blocks >= 16`` and divisible by ``TIERED_CHUNK_SIZE`` (8) and
-    ``ctx_bucket >= 131072``. Every profile has length ``num_blocks // 8``, ascending widths
-    in ``{0, 65536, 131072, 262144, ctx_bucket}`` with ``max(profile) == ctx_bucket`` (so
-    each profile belongs uniquely to ``ctx_bucket``'s ``block_table_tensor`` width), and the
-    final entry is always the uniform fallback ``(ctx_bucket,) * n_chunks``.
+    Applies when ``num_blocks >= max(2 * chunk_size, min_blocks)`` and divisible by ``chunk_size``
+    (default ``8``, or ``4`` via ``VLLM_NEURON_ERGO_VERIFY_TIERED_CHUNK_SIZE=4``) and
+    ``ctx_bucket >= min_ctx`` (default ``131072``). Every profile has length
+    ``num_blocks // chunk_size``, ascending widths in ``{0, 65536, 131072, 262144, ctx_bucket}``
+    with ``max(profile) == ctx_bucket`` (so each profile belongs uniquely to ``ctx_bucket``'s
+    ``block_table_tensor`` width), and the final entry is always the uniform fallback
+    ``(ctx_bucket,) * n_chunks``.
     """
-    if (
-        num_blocks < 2 * TIERED_CHUNK_SIZE
-        or num_blocks % TIERED_CHUNK_SIZE != 0
-        or ctx_bucket < 131072
-    ):
+    cs = verify_tiered_chunk_size() if chunk_size is None else int(chunk_size)
+    if cs not in (4, 8):
+        raise ValueError(f"tiered chunk_size must be 4 or 8, got {cs}")
+    mc = verify_tiered_min_ctx() if min_ctx is None else int(min_ctx)
+    mb_raw = verify_tiered_min_blocks() if min_blocks is None else int(min_blocks)
+    mb = max(2 * cs, mb_raw)
+    if num_blocks < mb or num_blocks % cs != 0 or ctx_bucket < mc:
         return ()
-    n_chunks = num_blocks // TIERED_CHUNK_SIZE
+    n_chunks = num_blocks // cs
     full = (int(ctx_bucket),) * n_chunks
     if n_chunks == 2:
         raw = [
@@ -926,6 +1009,7 @@ def build_block_layout(
     max_s: int = VERIFY_BLOCK_MAX_S,
     slot_needed_lens: Sequence[int] | None = None,
     tier_boundaries: Sequence[int] = TIERED_BOUNDARIES,
+    tiered_chunk_size: int | None = None,
 ) -> RowBlockLayout:
     """Pack a ``RowLayout`` into fixed-shape ``[num_blocks, block_s]`` request-aligned blocks.
 
@@ -1012,10 +1096,11 @@ def build_block_layout(
         lane = block_dst % block_s
         inv_arr = np.asarray(inv_order, dtype=np.int64)
         block_dst = inv_arr[old_blk] * block_s + lane
-        if num_blocks % TIERED_CHUNK_SIZE == 0:
+        cs = verify_tiered_chunk_size() if tiered_chunk_size is None else int(tiered_chunk_size)
+        if cs > 0 and num_blocks % cs == 0:
             chunk_max_lens = tuple(
-                max(sorted_lens[c : c + TIERED_CHUNK_SIZE])
-                for c in range(0, num_blocks, TIERED_CHUNK_SIZE)
+                max(sorted_lens[c : c + cs])
+                for c in range(0, num_blocks, cs)
             )
 
     total = layout.live_rows if layout.share_pad_row else (int(layout.cu_sampled[-1]) if layout.padded_reqs > 0 else 0)

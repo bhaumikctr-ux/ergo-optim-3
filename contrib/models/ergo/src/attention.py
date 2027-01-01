@@ -26,7 +26,7 @@ from .config import (
 )
 from . import prefill_flat as _prefill_flat
 from . import reduce as _reduce
-from .dcp_rows import _dcp_row_state, dcp_row_chunks
+from .dcp_rows import _dcp_row_state, _kernel_call_fits_one_tile, dcp_row_chunks
 from .fp8_kv_write import (
     _clamp_rows_narrow,
     _decode_write_index,
@@ -1184,14 +1184,23 @@ class ErgoAttention(nn.Module):
                 # a tensor-shape guard distinguishing each tier profile.
                 tier_tag_len = int(tier_tag.shape[0])
             if raw_widths is not None:
-                # Match TIERED_CHUNK_SIZE=8 chunking when dcp_row_chunks permits >= 8 blocks/call
-                # (e.g., K <= 3 with block_s=4 or small s_prior). Never exceed dcp_row_chunks's limit.
-                if (
-                    len(raw_widths) > len(chunks)
-                    and len(raw_widths) * 8 == B
-                    and all(c >= 8 for c in chunks)
-                ):
-                    chunks = [8] * len(raw_widths)
+                # Match the tiered chunk width (4 or 8 blocks/call) when dcp_row_chunks
+                # permits it (never exceeding dcp_row_chunks's SBUF-safe batch tile limit).
+                n_w = len(raw_widths)
+                if n_w > 0 and B % n_w == 0:
+                    chunk_sz = B // n_w
+                    if (
+                        chunk_sz in (4, 8)
+                        and n_w >= len(chunks)
+                        and all(c >= chunk_sz for c in chunks)
+                        and _kernel_call_fits_one_tile(
+                            chunk_sz,
+                            self.num_heads_per_rank * self.dcp_size,
+                            s_prior,
+                            s_active=S,
+                        )
+                    ):
+                        chunks = [chunk_sz] * n_w
                 if len(raw_widths) == len(chunks):
                     align = max(block_size, 128)
                     chunk_s_priors = tuple(

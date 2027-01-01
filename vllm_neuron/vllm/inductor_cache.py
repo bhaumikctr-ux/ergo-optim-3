@@ -339,6 +339,10 @@ def _model_graph_switches() -> dict[str, str]:
         ("VLLM_NEURON_ERGO_DENSE4_MIN_T", "0"),
         # prefill FP8 MoE CTE block size: 256 (default), 128, or auto (128 for T <= 4096)
         ("VLLM_NEURON_ERGO_MOE_PREFILL_BLOCK", "256"),
+        # length-stratified tiered verify chunk width (8 default, or 4 for B=12/16), min ctx, and min blocks
+        ("VLLM_NEURON_ERGO_VERIFY_TIERED_CHUNK_SIZE", "8"),
+        ("VLLM_NEURON_ERGO_VERIFY_TIERED_MIN_CTX", "131072"),
+        ("VLLM_NEURON_ERGO_VERIFY_TIERED_MIN_BLOCKS", "0"),
         # how an FP8 global layer's cache is bound (uint8, bf16, separate, separate_fp8): another dtype of the cache inputs
         ("VLLM_NEURON_FP8_KV_CARRIER", "uint8"),
     ):
