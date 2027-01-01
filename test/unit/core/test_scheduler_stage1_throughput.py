@@ -558,7 +558,7 @@ def test_1b_protect_hit_paths_includes_fit_deferred_long_prompts(monkeypatch):
     monkeypatch.setattr(
         sched_mod,
         "move_hit_blocks_to_mru",
-        lambda pool, hits: protected_hits.extend(hits) or len(hits),
+        lambda pool, hits, **kw: protected_hits.extend(hits) or len(hits),
     )
     s._protect_hit_paths()
     assert ["blk_small"] in protected_hits

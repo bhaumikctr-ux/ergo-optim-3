@@ -224,6 +224,18 @@ SWITCHES: dict[str, Switch] = {
         "1", "host", SETTINGS, read_in="vllm_neuron/vllm/core/scheduler.py",
         evidence="Host-side minimum running decode count before ITL-guard interleave activates.",
     ),
+    _P + "INTERLEAVE_ELASTIC_TIERS": Switch(
+        "0", "host", SETTINGS, read_in="vllm_neuron/vllm/core/scheduler.py",
+        evidence="Host-side 3-tier elastic ITL-guarded prefill chunking over compiled buckets; no graph change.",
+    ),
+    _P + "DECODE_ADMISSION_ITL_MARGIN_MS": Switch(
+        "0", "host", SETTINGS, read_in="vllm_neuron/vllm/core/scheduler.py",
+        evidence="Host-side closed-loop B-Cap decode admission governor ITL margin (ms); no graph change.",
+    ),
+    _P + "DECODE_ADMISSION_ITL_MIN_SEQS": Switch(
+        "8", "host", SETTINGS, read_in="vllm_neuron/vllm/core/scheduler.py",
+        evidence="Host-side minimum running decode count before B-Cap admission governor can hold new waiters.",
+    ),
 }
 
 

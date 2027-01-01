@@ -65,6 +65,10 @@ if TYPE_CHECKING:
     VLLM_NEURON_INTERLEAVE_SUBCHUNK_GUARD: Optional[str] = None
     VLLM_NEURON_WAITING_FIT_FIRST: Optional[str] = None
     VLLM_NEURON_PRIORITIZE_COMPLETED_KV_HOLDING: Optional[str] = None
+    # Opt 4: 3-tier elastic ITL-guarded prefill chunking + closed-loop B-Cap decode admission governor (default off).
+    VLLM_NEURON_INTERLEAVE_ELASTIC_TIERS: Optional[str] = None
+    VLLM_NEURON_DECODE_ADMISSION_ITL_MARGIN_MS: Optional[str] = None
+    VLLM_NEURON_DECODE_ADMISSION_ITL_MIN_SEQS: Optional[str] = None
     # Path of a key=value file the scheduler re-reads for the scheduler
     # options above while the server runs (benchmark sweeps). See NeuronScheduler.
     VLLM_NEURON_SCHEDULER_CONTROL_FILE: Optional[str] = None
@@ -669,6 +673,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_NEURON_PRIORITIZE_COMPLETED_KV_HOLDING": lambda: os.getenv(
         "VLLM_NEURON_PRIORITIZE_COMPLETED_KV_HOLDING"
+    ),
+    "VLLM_NEURON_INTERLEAVE_ELASTIC_TIERS": lambda: os.getenv(
+        "VLLM_NEURON_INTERLEAVE_ELASTIC_TIERS"
+    ),
+    "VLLM_NEURON_DECODE_ADMISSION_ITL_MARGIN_MS": lambda: os.getenv(
+        "VLLM_NEURON_DECODE_ADMISSION_ITL_MARGIN_MS"
+    ),
+    "VLLM_NEURON_DECODE_ADMISSION_ITL_MIN_SEQS": lambda: os.getenv(
+        "VLLM_NEURON_DECODE_ADMISSION_ITL_MIN_SEQS"
     ),
     "VLLM_NEURON_SCHEDULER_CONTROL_FILE": lambda: os.getenv(
         "VLLM_NEURON_SCHEDULER_CONTROL_FILE"

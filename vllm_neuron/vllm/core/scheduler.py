@@ -635,6 +635,16 @@ class NeuronScheduler(Scheduler):
             "prioritize_completed_kv_holding": _scheduler_option(
                 neuron_config, "prioritize_completed_kv_holding", False
             ),
+            # Opt 4: 3-tier elastic prefill chunking + closed-loop B-Cap decode admission governor (default off).
+            "interleave_elastic_tiers": _scheduler_option(
+                neuron_config, "interleave_elastic_tiers", False
+            ),
+            "decode_admission_itl_margin_ms": _scheduler_option(
+                neuron_config, "decode_admission_itl_margin_ms", 0.0
+            ),
+            "decode_admission_itl_min_seqs": _scheduler_option(
+                neuron_config, "decode_admission_itl_min_seqs", 8
+            ),
         }
         # request id -> (uncached prompt tokens, scheduler clock when looked up).
         self._uncached_tokens: dict[str, tuple[int, float]] = {}
@@ -819,6 +829,17 @@ class NeuronScheduler(Scheduler):
         prioritize_kv_holding = _parse_bool_opt(
             "prioritize_completed_kv_holding", False
         )
+        interleave_elastic_tiers = _parse_bool_opt("interleave_elastic_tiers", False)
+        adm_itl_margin_ms = float(options.get("decode_admission_itl_margin_ms", 0.0))
+        if not (adm_itl_margin_ms >= 0.0 and math.isfinite(adm_itl_margin_ms)):
+            raise ValueError(
+                f"decode_admission_itl_margin_ms must be >= 0 and finite, got {adm_itl_margin_ms}"
+            )
+        adm_itl_min_seqs = int(options.get("decode_admission_itl_min_seqs", 8))
+        if adm_itl_min_seqs < 1:
+            raise ValueError(
+                f"decode_admission_itl_min_seqs must be >= 1, got {adm_itl_min_seqs}"
+            )
         itl_guard_osl = int(options.get("interleave_itl_guard_osl", 200))
         if itl_guard_osl < 1:
             raise ValueError(
@@ -868,6 +889,9 @@ class NeuronScheduler(Scheduler):
         self.interleave_subchunk_guard = itl_subchunk_guard
         self.waiting_fit_first = waiting_fit_first
         self.prioritize_completed_kv_holding = prioritize_kv_holding
+        self.interleave_elastic_tiers = interleave_elastic_tiers
+        self.decode_admission_itl_margin_s = adm_itl_margin_ms / 1e3
+        self.decode_admission_itl_min_seqs = adm_itl_min_seqs
         self._interleave_subchunk_latch: tuple[int, int] | None = None
 
     def _log_scheduler_options(self) -> None:
@@ -1458,6 +1482,8 @@ class NeuronScheduler(Scheduler):
             or len(self.running) + loading >= self.max_num_active_reqs
         ):
             return self._no_pass("no free seat")
+        if self._decode_admission_itl_governor_blocks():
+            return self._no_pass("decode ITL governor")
         memo = {}
         found = None
         for req in self.waiting:
@@ -1660,13 +1686,12 @@ class NeuronScheduler(Scheduler):
         pool = manager.block_pool
         coordinator = getattr(manager, "coordinator", None)
         sliding_pool = getattr(coordinator, "sliding_pool", None)
+        sliding_fbq = getattr(sliding_pool, "free_block_queue", None)
         stamp = (
             tuple(req.request_id for req in want),
             self._hit_cache_version(),
             pool.free_block_queue.num_free_blocks,
-            sliding_pool.free_block_queue.num_free_blocks
-            if sliding_pool is not None
-            else None,
+            sliding_fbq.num_free_blocks if sliding_fbq is not None else None,
         )
         if stamp == self._protected:
             return
@@ -1807,6 +1832,7 @@ class NeuronScheduler(Scheduler):
             self.interleave_itl_guard,
             self.interleave_subchunk_tokens,
             getattr(self, "interleave_subchunk_guard", False),
+            getattr(self, "interleave_elastic_tiers", False),
         )
         try:
             for line in text.splitlines():
@@ -1837,6 +1863,7 @@ class NeuronScheduler(Scheduler):
             self.interleave_itl_guard,
             self.interleave_subchunk_tokens,
             getattr(self, "interleave_subchunk_guard", False),
+            getattr(self, "interleave_elastic_tiers", False),
         )
         if new != old:
             # A new turn starts under the new options.
@@ -2068,6 +2095,80 @@ class NeuronScheduler(Scheduler):
             return None
         return requested
 
+    def _interleave_elastic_tier_buckets(self) -> list[int]:
+        """Descending list of compiled DCP-aligned prefill buckets for elastic tiering."""
+        if getattr(self, "_pack", 1) > 1:
+            return []
+        max_budget = int(self.scheduler_config.max_num_batched_tokens)
+        dcp_stride = max(1, int(getattr(self, "_dcp_stride", 1)))
+        min_cap = max(0, int(getattr(self, "interleave_subchunk_tokens", 0) or 0))
+        buckets = sorted(
+            {
+                int(b)
+                for b in (getattr(self, "num_batched_tokens_buckets", None) or ())
+                if 0 < int(b) <= max_budget and int(b) % dcp_stride == 0
+            },
+            reverse=True,
+        )
+        if min_cap > 0:
+            filtered = [b for b in buckets if b >= min_cap]
+            if filtered:
+                return filtered
+        return buckets
+
+    def _interleave_tier_duration_s(
+        self, bucket: int, max_bucket: int, pre_full: float
+    ) -> float:
+        """Measured EMA duration for ``bucket`` if observed, else conservative upper estimate."""
+        ema = self._prefill_bucket_time_ema.get(bucket)
+        if ema is not None and ema > 0.0:
+            return ema
+        if bucket >= max_bucket or max_bucket <= 0:
+            return pre_full
+        ratio = float(bucket) / float(max_bucket)
+        return pre_full * (0.25 + 0.75 * ratio)
+
+    def _decode_admission_itl_governor_blocks(self) -> bool:
+        """True when closed-loop decode ITL pressure should hold new waiting admissions.
+
+        Livelock invariants:
+          - Default OFF when ``decode_admission_itl_margin_s <= 0`` or ``decode_target_s <= 0``.
+          - Never blocks when ``len(running_decodes) < decode_admission_itl_min_seqs``.
+          - Only gates brand-new ``self.waiting`` admissions (never ``running_pre`` or
+            ``kv_holding_waiting`` promotions).
+          - Disabled automatically when ``_ttft_guard_on`` is active.
+        """
+        margin_s = float(getattr(self, "decode_admission_itl_margin_s", 0.0) or 0.0)
+        if margin_s <= 0.0 or getattr(self, "_ttft_guard_on", False):
+            return False
+        target = float(getattr(self, "decode_target_s", 0.0) or 0.0)
+        if target <= 0.0:
+            return False
+        min_seqs = int(getattr(self, "decode_admission_itl_min_seqs", 8) or 8)
+        running_decodes = [
+            r for r in self.running if not self._is_prefill_request(r)
+        ]
+        if len(running_decodes) < min_seqs:
+            return False
+        dec = self._step_time_ema.get("decode")
+        if dec is None or dec <= 0.0:
+            return False
+        budget_s = max(0.0, target - margin_s)
+        al_p25 = self._interleave_p25_al(running_decodes)
+        if (dec / max(1.0, al_p25)) > budget_s:
+            return True
+        now = self._clock()
+        cur_itls = sorted(
+            itl
+            for r in running_decodes
+            if (itl := self._projected_itl_after(r, now, 0.0)) is not None
+        )
+        if len(cur_itls) >= min_seqs:
+            p90_idx = min(len(cur_itls) - 1, math.ceil(0.9 * len(cur_itls)) - 1)
+            if cur_itls[p90_idx] > budget_s:
+                return True
+        return False
+
     def _interleave_decode_should_end(self, running_decodes: list[Request]) -> bool:
         """Decide whether the current interleaved decode turn should yield to prefill.
 
@@ -2123,12 +2224,52 @@ class NeuronScheduler(Scheduler):
                 self._interleave_subchunk_latch = None
             return done
 
+        elastic_on = bool(getattr(self, "interleave_elastic_tiers", False))
+        elastic_tiers = self._interleave_elastic_tier_buckets() if elastic_on else []
+        max_budget = int(self.scheduler_config.max_num_batched_tokens)
+        n_chunks = max(1, int(self.prefill_chunks_per_decode_step))
+
         # 2. Risk-deferring: protect young short-OSL requests from prefill phase-quantization spikes.
         if (
             young_at_risk
             and not self._ttft_guard_on
             and len(running_decodes) >= self.interleave_min_decode_concurrency
         ):
+            if elastic_on and len(elastic_tiers) >= 2:
+                top_b = elastic_tiers[0]
+                for tier_b in elastic_tiers:
+                    t_tier = self._interleave_tier_duration_s(tier_b, top_b, pre_full)
+                    t_turn = n_chunks * t_tier
+                    young_breach = False
+                    for req in running_decodes:
+                        if int(getattr(req, "num_output_tokens", 0)) > guard_osl:
+                            continue
+                        proj_t = self._projected_itl_after(req, now, t_turn)
+                        if proj_t is not None and proj_t > target:
+                            young_breach = True
+                            break
+                    if not young_breach:
+                        al_p25 = self._interleave_p25_al(running_decodes)
+                        need_t = t_turn / max(0.25 * dec, target * al_p25 - dec)
+                        m_tier = max(
+                            self.decode_steps_per_prefill,
+                            min(self.interleave_max_decode_steps, math.ceil(need_t)),
+                        )
+                        done = self._interleave_decode_steps >= m_tier
+                        if done:
+                            self._interleave_subchunk_latch = (
+                                (tier_b, n_chunks) if tier_b < max_budget else None
+                            )
+                        return done
+                # Even the smallest compiled tier would breach a young request: hold up to
+                # interleave_max_decode_steps, then force the gentlest tier on release.
+                done = self._interleave_decode_steps >= self.interleave_max_decode_steps
+                if done:
+                    gentlest = elastic_tiers[-1]
+                    self._interleave_subchunk_latch = (
+                        (gentlest, n_chunks) if gentlest < max_budget else None
+                    )
+                return done
             if getattr(self, "interleave_subchunk_guard", False):
                 sub_cap = self._resolve_interleave_subchunk_bucket(warn=False)
                 pre_sub = (
@@ -2170,6 +2311,33 @@ class NeuronScheduler(Scheduler):
                 self._interleave_subchunk_latch = None
             return done
 
+        # 2.5 Elastic mature-decode opportunity tier: if a smaller tier keeps EVERY measured
+        # decode safe under its turn latency, yield on that tier's steady-state cadence.
+        if elastic_on and has_measured_req and len(elastic_tiers) >= 2:
+            top_b = elastic_tiers[0]
+            for tier_b in elastic_tiers[1:]:
+                t_tier = self._interleave_tier_duration_s(tier_b, top_b, pre_full)
+                t_turn = n_chunks * t_tier
+                all_safe = True
+                for req in running_decodes:
+                    proj_t = self._projected_itl_after(req, now, t_turn)
+                    if proj_t is not None and proj_t > target:
+                        all_safe = False
+                        break
+                if all_safe:
+                    al_p25 = self._interleave_p25_al(running_decodes)
+                    need_t = t_turn / max(0.25 * dec, target * al_p25 - dec)
+                    m_tier = max(
+                        self.decode_steps_per_prefill,
+                        min(self.interleave_max_decode_steps, math.ceil(need_t)),
+                    )
+                    done = self._interleave_decode_steps >= m_tier
+                    if done:
+                        self._interleave_subchunk_latch = (
+                            (tier_b, n_chunks) if tier_b < max_budget else None
+                        )
+                    return done
+
         # 3. Baseline P25-acceptance-length step budget.
         al_p25 = self._interleave_p25_al(running_decodes)
         need = (
@@ -2190,10 +2358,11 @@ class NeuronScheduler(Scheduler):
     ) -> int | None:
         """Return a DCP-aligned compiled sub-chunk token cap when a prefill step must
         interrupt at-risk young decode requests, or ``None`` for a full chunk."""
+        elastic_on = bool(getattr(self, "interleave_elastic_tiers", False))
         if (
             not prefill_only_step
             or not getattr(self, "interleave_itl_guard", False)
-            or getattr(self, "interleave_subchunk_tokens", 0) <= 0
+            or (not elastic_on and getattr(self, "interleave_subchunk_tokens", 0) <= 0)
             or getattr(self, "_pack", 1) > 1
             or not running_holdback
         ):
@@ -2210,23 +2379,46 @@ class NeuronScheduler(Scheduler):
         if pre_full is None:
             return None
 
-        cap = self._resolve_interleave_subchunk_bucket(warn=True)
-        if cap is None:
-            return None
-
         remaining_chunks = max(
             1,
             int(self.prefill_chunks_per_decode_step)
             - int(getattr(self, "_prefill_steps_since_decode", 0)),
         )
-        pre_full_rem = remaining_chunks * pre_full
         now = self._clock()
         guard_osl = self.interleave_itl_guard_osl
-        for req in running_holdback:
-            if self._is_prefill_request(req):
-                continue
-            if int(getattr(req, "num_output_tokens", 0)) > guard_osl:
-                continue
+        young_holdback = [
+            req
+            for req in running_holdback
+            if not self._is_prefill_request(req)
+            and int(getattr(req, "num_output_tokens", 0)) <= guard_osl
+        ]
+        if not young_holdback:
+            return None
+
+        if elastic_on:
+            tiers = self._interleave_elastic_tier_buckets()
+            if len(tiers) < 2:
+                return None
+            max_budget = int(self.scheduler_config.max_num_batched_tokens)
+            top_b = tiers[0]
+            for tier_b in tiers:
+                t_tier = self._interleave_tier_duration_s(tier_b, top_b, pre_full)
+                rem_t = remaining_chunks * t_tier
+                if all(
+                    (proj := self._projected_itl_after(req, now, rem_t)) is None
+                    or proj <= target
+                    for req in young_holdback
+                ):
+                    return None if tier_b >= max_budget else tier_b
+            gentlest = tiers[-1]
+            return None if gentlest >= max_budget else gentlest
+
+        cap = self._resolve_interleave_subchunk_bucket(warn=True)
+        if cap is None:
+            return None
+
+        pre_full_rem = remaining_chunks * pre_full
+        for req in young_holdback:
             proj = self._projected_itl_after(req, now, pre_full_rem)
             if proj is not None and proj > target:
                 return cap
@@ -3695,6 +3887,12 @@ class NeuronScheduler(Scheduler):
                     self._kv_in_use_for_admission(),
                     self._max_kv_concurrent,
                 )
+            return False
+
+        # Closed-loop B-Cap decode admission ITL governor (opt-in; default off).
+        # Never blocks running prefill continuations or completed kv_holding_waiting
+        # promotions (those bypass can_schedule), and never blocks below min_seqs.
+        if self._decode_admission_itl_governor_blocks():
             return False
 
         return True
