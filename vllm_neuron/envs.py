@@ -255,6 +255,13 @@ if TYPE_CHECKING:
     # steps through the smallest warmed row graph instead (reclaims ~100-155 MiB HBM per decode
     # target; plain-only buckets with bucket >= max(rows) keep their no-spec NEFF). Default 0.
     VLLM_NEURON_DSPARK_ROWS_SKIP_NO_SPEC: int = 0
+    # 1 = enable RowPlanner v2: context-bucketed (padded_bucket, graph_rows, ctx_bucket) graph
+    # latency EMAs, zero-waste in-graph slack-row fill, unblocked rows=128 evaluation, and
+    # O(B)-calibrated cost prior. Default 0 preserves legacy planner behavior.
+    VLLM_NEURON_DSPARK_ROWS_PLANNER_V2: int = 0
+    # Minimum drafts/request floor (0 = off; e.g. 3) that prunes undersized (bucket, rows) verify
+    # NEFFs (such as (12, 32) and (16, 32)) from compile-time reachable_graphs and runtime dispatch.
+    VLLM_NEURON_DSPARK_ROWS_MIN_PER_REQ: int = 0
     # 1 = enable DSpark's shipped confidence_head.proj and CoRe-Draft confidence-adaptive verify row/graph
     # allocation with P90-ITL priority weighting under VLLM_NEURON_DSPARK_ROWS. Default 0.
     VLLM_NEURON_DSPARK_CONFIDENCE_ADAPTIVE: int = 0
@@ -581,6 +588,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_NEURON_DSPARK_CONF_MIN_PROB": lambda: _optional_perf_float_default(
         "VLLM_NEURON_DSPARK_CONF_MIN_PROB", 0.15
+    ),
+    "VLLM_NEURON_DSPARK_ROWS_PLANNER_V2": lambda: _optional_perf_flag_int(
+        "VLLM_NEURON_DSPARK_ROWS_PLANNER_V2"
+    ),
+    "VLLM_NEURON_DSPARK_ROWS_MIN_PER_REQ": lambda: optional_perf_int(
+        "VLLM_NEURON_DSPARK_ROWS_MIN_PER_REQ", 0
     ),
     "VLLM_NEURON_SPEC_MAX_CONTEXT": lambda: int(
         os.getenv("VLLM_NEURON_SPEC_MAX_CONTEXT", "0")

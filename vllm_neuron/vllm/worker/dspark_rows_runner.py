@@ -113,6 +113,12 @@ class DSparkRowsRunnerMixin:
                 return None
             # Restrict selection to graphs actually warmed for this bucket.
             graphs = tuple(self._rows_graphs_for_bucket(padded_num_reqs))
+        elif dspark_rows.rows_min_per_req() > 0:
+            # Restrict verify dispatch to warmed graphs for this bucket so pruned
+            # (bucket, rows) NEFFs can never be selected even on low-draft steps.
+            bucket_graphs = tuple(self._rows_graphs_for_bucket(padded_num_reqs))
+            if bucket_graphs:
+                graphs = bucket_graphs
         drafts = np.maximum(actual_arr - 1, 0)
         if int(drafts.max()) > self._rows_k():
             return None
@@ -482,6 +488,7 @@ class DSparkRowsRunnerMixin:
             buckets,
             max_num_seqs,
             share_pad_row=dspark_rows.is_share_pad_enabled(),
+            min_drafts_per_req=dspark_rows.rows_min_per_req(),
         )
 
     def _rows_graphs_for_bucket(self, batch_size: int) -> list[int]:

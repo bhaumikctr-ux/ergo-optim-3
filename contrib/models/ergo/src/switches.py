@@ -191,6 +191,11 @@ SWITCHES: dict[str, Switch] = {
     ),
     _P + "DSPARK_ROWS_SHARE_PAD": _graph("0", "1", "vllm_neuron/vllm/spec_decode/dspark_rows.py"),
     _P + "DSPARK_ROWS_SKIP_NO_SPEC": _graph("0", "1", "vllm_neuron/envs.py"),
+    _P + "DSPARK_ROWS_MIN_PER_REQ": _graph("0", "3", "vllm_neuron/vllm/spec_decode/dspark_rows.py"),
+    _P + "DSPARK_ROWS_PLANNER_V2": Switch(
+        "0", "host", SETTINGS, read_in="vllm_neuron/vllm/spec_decode/dspark_rows.py",
+        evidence="Host-side context-bucketed EMA, zero-waste slack fill, and unblocked rows=128 evaluation.",
+    ),
     _P + "DSPARK_CONFIDENCE_ADAPTIVE": _graph("0", "1", "vllm_neuron/model/qwen3/dspark_model.py"),
     _P + "DSPARK_CONF_MIN_PROB": Switch(
         "0.15", "host", SETTINGS, read_in="vllm_neuron/vllm/spec_decode/dspark_rows.py",

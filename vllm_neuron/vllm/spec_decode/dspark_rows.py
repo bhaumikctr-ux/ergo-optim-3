@@ -77,6 +77,79 @@ def confidence_min_prob(environ=None) -> float:
     return min(0.99, max(0.0, val))
 
 
+def is_planner_v2_enabled(environ=None) -> bool:
+    """Whether ``VLLM_NEURON_DSPARK_ROWS_PLANNER_V2=1`` is enabled (default off).
+
+    Enables context-bucketed graph latency EMAs, zero-waste in-graph slack-row fill,
+    unblocked evaluation of larger verify graphs (e.g. ``rows=128``), and an O(B)-calibrated
+    latency prior for ``VERIFY_BLOCK_ROWS=1`` + ``MXFP4_MID_T=1``.
+    """
+    env = os.environ if environ is None else environ
+    return _env_flag_enabled(env, "VLLM_NEURON_DSPARK_ROWS_PLANNER_V2")
+
+
+def rows_min_per_req(environ=None) -> int:
+    """Minimum drafts/request floor from ``VLLM_NEURON_DSPARK_ROWS_MIN_PER_REQ`` (default 0: off).
+
+    When > 0 (e.g. 3), prunes small verify row graphs (such as ``(12, 32)`` and ``(16, 32)``)
+    from both compile-time ``reachable_graphs`` and runtime ``plan_step`` / ``plan_step_confidence``
+    so high-B buckets never compile deadweight NEFFs or collapse to K=1 verify steps.
+    """
+    env = os.environ if environ is None else environ
+    raw = str(env.get("VLLM_NEURON_DSPARK_ROWS_MIN_PER_REQ", "0")).strip()
+    if not raw:
+        return 0
+    try:
+        val = int(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"VLLM_NEURON_DSPARK_ROWS_MIN_PER_REQ must be a non-negative integer, got {raw!r}"
+        ) from exc
+    if val < 0:
+        raise ValueError(
+            f"VLLM_NEURON_DSPARK_ROWS_MIN_PER_REQ must be >= 0, got {val}"
+        )
+    return min(val, MAX_ROWS)
+
+
+def min_graph_for_bucket(
+    padded: int,
+    graphs: Sequence[int],
+    k: int,
+    buckets: Sequence[int],
+    *,
+    share_pad_row: bool = False,
+    min_drafts_per_req: int = 0,
+) -> int | None:
+    """Minimum allowed row graph for request bucket ``padded`` under ``min_drafts_per_req``.
+
+    Depends strictly on compile-time bucket geometry (never on runtime ``avail`` or live
+    request count inside the bucket) so compile-time ``reachable_graphs`` and runtime
+    ``plan_step`` / ``plan_step_confidence`` / ``_rows_plan_step`` always agree on the exact
+    set of warmed graphs for ``padded``.
+    """
+    if not graphs:
+        return None
+    min_k = max(0, int(min_drafts_per_req))
+    if min_k <= 0:
+        return graphs[0]
+    sorted_b = sorted(set(int(b) for b in buckets if int(b) > 0))
+    prev_b = 0
+    for b in sorted_b:
+        if b < padded:
+            prev_b = b
+        else:
+            break
+    n_lo = prev_b + 1
+    if n_lo > padded:
+        n_lo = 1
+    pad_rows = (1 if n_lo < padded else 0) if share_pad_row else (padded - n_lo)
+    eff_min_k = min(max(0, int(k)), min_k)
+    lo_min = max(padded, n_lo * (1 + eff_min_k) + pad_rows)
+    floor_g = graph_rows_for(min(lo_min, graphs[-1]), graphs)
+    return floor_g if floor_g is not None else graphs[-1]
+
+
 def parse_rows(text: str) -> tuple[int, ...]:
     """Parse ``"32,64,128"`` (verify row counts, ascending) into a tuple; empty text is off (empty tuple).
 
@@ -191,6 +264,7 @@ def plan_step(
     buckets: Sequence[int],
     rank: Sequence[int] | None = None,
     share_pad_row: bool = False,
+    min_drafts_per_req: int = 0,
 ) -> RowPlan | None:
     """Plan a verify step: how many drafts each request takes, and which graph runs it. None = plain decode step.
 
@@ -218,15 +292,29 @@ def plan_step(
     if n == 0 or not graphs:
         return None
     padded = padded_requests(n, buckets)
+    eff_graphs = tuple(graphs)
+    if min_drafts_per_req > 0:
+        floor_g = min_graph_for_bucket(
+            padded,
+            eff_graphs,
+            k,
+            buckets,
+            share_pad_row=share_pad_row,
+            min_drafts_per_req=min_drafts_per_req,
+        )
+        if floor_g is not None:
+            eff_graphs = tuple(g for g in eff_graphs if g >= floor_g)
+        if not eff_graphs:
+            return None
     pad_rows = (1 if n < padded else 0) if share_pad_row else (padded - n)
     caps = [min(k, max(0, int(a))) for a in avail]
     if sum(caps) == 0:
         return None
     want = max(n + sum(caps) + pad_rows, padded)
-    graph = graph_rows_for(want, graphs)
+    graph = graph_rows_for(want, eff_graphs)
     if graph is not None:
         return RowPlan(graph, padded, tuple(caps))
-    graph = graphs[-1]
+    graph = eff_graphs[-1]
     if graph < padded:
         return None
     free = graph - pad_rows - n
@@ -320,6 +408,8 @@ def plan_step_confidence(
     graph_costs: Mapping[int, float] | None = None,
     min_prob: float = 0.15,
     share_pad_row: bool = False,
+    planner_v2: bool = False,
+    min_drafts_per_req: int = 0,
 ) -> RowPlan | None:
     """CoRe-Draft confidence-adaptive verify planner over ``VLLM_NEURON_DSPARK_ROWS``.
 
@@ -329,6 +419,20 @@ def plan_step_confidence(
       2. Allocate verify rows to maximize expected weighted accepted tokens for each candidate graph ``g``;
       3. Select the graph ``g`` maximizing expected weighted tokens per unit step latency
          ``R(g) / C(g)`` (downshifting e.g. 128->64 or 64->32 when extra tail rows are low-yield).
+
+    When ``planner_v2=True`` (``VLLM_NEURON_DSPARK_ROWS_PLANNER_V2=1``):
+      - Never leaves already-paid slack rows inside a chosen graph ``g`` empty (pass 1 fills
+        ``S_{i,j} >= min_prob``, pass 2 fills remaining paid slack up to ``caps[i]`` in
+        descending weighted survival order);
+      - Does NOT prematurely break before evaluating larger graphs (e.g. ``g=128``) when
+        ``eff_caps`` fits in ``g=64``, breaking only when full ``caps`` are satisfied;
+      - Uses an O(B)-calibrated prior (``1.0 + 0.0011 * g``) matching ``VERIFY_BLOCK_ROWS=1`` +
+        ``MXFP4_MID_T=1`` scaling;
+      - Never returns ``None`` on transient low-confidence streaks while ``sum(caps) > 0``.
+
+    When ``min_drafts_per_req > 0`` (``VLLM_NEURON_DSPARK_ROWS_MIN_PER_REQ``), restricts
+    candidate graphs to ``>= min_graph_for_bucket(...)`` so runtime never selects a pruned
+    ``(padded, g)`` NEFF.
 
     Composes directly with ``VLLM_NEURON_ERGO_VERIFY_BLOCK_ROWS=1`` (compact ``RowLayout`` packed by
     :func:`build_block_layout`) and ``VLLM_NEURON_DSPARK_ROWS_SHARE_PAD=1``.
@@ -357,21 +461,48 @@ def plan_step_confidence(
                 break
         eff_caps.append(ec)
 
-    if sum(eff_caps) == 0:
+    if not planner_v2 and sum(eff_caps) == 0:
         return None
 
     pad_rows = (1 if n < padded else 0) if share_pad_row else (padded - n)
-    feasible_graphs = [g for g in graphs if g >= padded and (g - pad_rows - n) >= 1]
+    floor_g = (
+        min_graph_for_bucket(
+            padded,
+            graphs,
+            k,
+            buckets,
+            share_pad_row=share_pad_row,
+            min_drafts_per_req=min_drafts_per_req,
+        )
+        if min_drafts_per_req > 0
+        else None
+    )
+    feasible_graphs = [
+        g
+        for g in graphs
+        if g >= padded and (g - pad_rows - n) >= 1 and (floor_g is None or g >= floor_g)
+    ]
     if not feasible_graphs:
         return None
 
-    # Dimensionless latency prior (~6% per 32 verify rows). When graph_costs has measured
-    # latencies (e.g. seconds) for only a subset of candidate graphs, anchor unobserved
-    # graphs onto the SAME unit scale instead of mixing measured seconds (e.g. 0.17s) with
-    # unitless fallback costs (e.g. 1.32), which would permanently lock onto the first
-    # observed smaller graph.
+    if planner_v2 and min_drafts_per_req > 0 and n >= 2:
+        # Runtime P90 floor: skip undersized graphs that would truncate requests below
+        # min(caps[i], min_drafts_per_req) when a larger feasible graph fits actual_need.
+        # Capping by sum(min(c, min_drafts_per_req)) guarantees the chosen graph's allocated
+        # rows exceed every skipped smaller graph, so the runner dispatches the exact same NEFF.
+        min_k_eff = min(k, int(min_drafts_per_req))
+        actual_need = sum(min(c, min_k_eff) for c in caps)
+        wide_enough = [g for g in feasible_graphs if (g - pad_rows - n) >= actual_need]
+        if wide_enough:
+            feasible_graphs = wide_enough
+
+    # Dimensionless latency prior. When graph_costs has measured latencies (e.g. seconds)
+    # for only a subset of candidate graphs, anchor unobserved graphs onto the SAME unit
+    # scale instead of mixing measured seconds with unitless fallback costs.
+    prior_slope = 0.0011 if planner_v2 else 0.002
+
     def _prior_cost(g_val: int) -> float:
-        return 1.0 + 0.002 * float(g_val)
+        return 1.0 + prior_slope * float(g_val)
 
     observed: dict[int, float] = {}
     if graph_costs is not None:
@@ -398,7 +529,19 @@ def plan_step_confidence(
         prev_cost = cost
 
         free = g - pad_rows - n
-        drafts = allocate_confidence_rows(eff_caps, survivals, free, weights)
+        if planner_v2:
+            # Pass 1: fill high-confidence drafts (S_{i,j} >= min_prob).
+            drafts = allocate_confidence_rows(eff_caps, survivals, free, weights)
+            # Pass 2: zero-waste slack fill — fill remaining paid verify rows up to full caps
+            # in descending weighted marginal survival order (zero extra latency!).
+            rem_free = free - sum(drafts)
+            if rem_free > 0:
+                rem_caps = [caps[i] - drafts[i] for i in range(n)]
+                rem_surv = [survivals[i][drafts[i] :] for i in range(n)]
+                extra = allocate_confidence_rows(rem_caps, rem_surv, rem_free, weights)
+                drafts = [drafts[i] + extra[i] for i in range(n)]
+        else:
+            drafts = allocate_confidence_rows(eff_caps, survivals, free, weights)
         if sum(drafts) == 0:
             continue
 
@@ -411,7 +554,8 @@ def plan_step_confidence(
             best_rate = rate
             best_plan = RowPlan(g, padded, tuple(drafts))
 
-        if all(drafts[i] >= eff_caps[i] for i in range(n)):
+        sat_caps = caps if planner_v2 else eff_caps
+        if all(drafts[i] >= sat_caps[i] for i in range(n)):
             break
 
     return best_plan
@@ -423,12 +567,16 @@ def reachable_graphs(
     buckets: Sequence[int],
     max_num_seqs: int,
     share_pad_row: bool = False,
+    min_drafts_per_req: int = 0,
 ) -> list[tuple[int, int]]:
     """Every ``(request bucket, graph rows)`` pair a verify step can take: what the warm-up compiles.
 
     A step with ``n`` live requests has between ``n + 1`` (one draft) and ``min(n * (K + 1), budget)`` rows, plus
     the padding requests' rows (or 1 shared row when ``share_pad_row=True``); the graphs it can take are the
     listed row counts from the smallest that holds the first to the smallest that holds the last.
+
+    When ``min_drafts_per_req > 0`` (``VLLM_NEURON_DSPARK_ROWS_MIN_PER_REQ``), graphs below
+    :func:`min_graph_for_bucket` are pruned for that bucket.
 
     Example:
         >>> reachable_graphs(7, (32, 64, 128), (1, 2, 4, 8, 16, 32), 32)
@@ -442,12 +590,24 @@ def reachable_graphs(
         padded = padded_requests(n, buckets)
         pad_rows = (1 if n < padded else 0) if share_pad_row else (padded - n)
         lo = max(n + 1 + pad_rows, padded)
-        hi = min(n * (k + 1) + pad_rows, top)
+        hi = min(max(n * (k + 1) + pad_rows, padded), top)
         if lo > hi:
             continue
         first, last = graph_rows_for(lo, graphs), graph_rows_for(hi, graphs)
         if first is None or last is None:
             continue
+        if min_drafts_per_req > 0:
+            floor_g = min_graph_for_bucket(
+                padded,
+                graphs,
+                k,
+                buckets,
+                share_pad_row=share_pad_row,
+                min_drafts_per_req=min_drafts_per_req,
+            )
+            if floor_g is not None:
+                first = max(first, floor_g)
+                last = max(last, floor_g)
         out.update((padded, g) for g in graphs if first <= g <= last)
     return sorted(out)
 

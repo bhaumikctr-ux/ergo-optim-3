@@ -425,9 +425,21 @@ class NeuronScheduler(Scheduler):
         self.rows_stats = {"spec_steps": 0, "plain_steps": 0, "plain_rows": 0}
         self._rows_clock = 0
         self._rows_cut: list[tuple] = []  # (request, its drafts before the cut, its _rows_last before) of this step
-        self._rows_graph_time_ema: dict[tuple[int, int], float] = {}
-        self._pending_step_rows_graph: dict[int, tuple[int, int]] = {}
-        self._last_planned_rows_graph: tuple[int, int] | None = None
+        self._decode_ctx_buckets: tuple[int, ...] = tuple(
+            sorted(int(x) for x in (neuron_config.get("decode_context_length_buckets") or ()))
+        )
+        raw_grid = neuron_config.get("decode_grid_buckets") or ()
+        grid_ctx_by_bucket: dict[int, tuple[int, ...]] = {}
+        for pair in raw_grid:
+            if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                b_i, c_i = int(pair[0]), int(pair[1])
+                grid_ctx_by_bucket[b_i] = tuple(
+                    sorted(set(grid_ctx_by_bucket.get(b_i, ())) | {c_i})
+                )
+        self._decode_grid_ctx_by_bucket: dict[int, tuple[int, ...]] = grid_ctx_by_bucket
+        self._rows_graph_time_ema: dict[tuple[int, ...], float] = {}
+        self._pending_step_rows_graph: dict[int, tuple[int, ...]] = {}
+        self._last_planned_rows_graph: tuple[int, ...] | None = None
 
         # Pre-initialize metric labels so they appear at /metrics immediately
         for bucket_size in self.num_batched_tokens_buckets:
@@ -5000,6 +5012,27 @@ class NeuronScheduler(Scheduler):
             keys.append((0 if whole else (1 if drafted_at < 0 else 2), drafted_at, i))
         rank = sorted(range(len(running)), key=keys.__getitem__)
         share_pad = dspark_rows.is_share_pad_enabled()
+        planner_v2 = dspark_rows.is_planner_v2_enabled()
+        min_per_req = dspark_rows.rows_min_per_req()
+        padded_bucket = dspark_rows.padded_requests(len(running), self.num_seqs_buckets)
+        ctx_bucket = 0
+        if planner_v2:
+            grid_map = getattr(self, "_decode_grid_ctx_by_bucket", None) or {}
+            ctx_buckets = grid_map.get(padded_bucket) or getattr(self, "_decode_ctx_buckets", ())
+            if ctx_buckets:
+                max_len = max(
+                    (
+                        int(getattr(r, "num_computed_tokens", 0) or 0)
+                        + 1
+                        + len(getattr(r, "spec_token_ids", None) or ())
+                        for r in running
+                    ),
+                    default=0,
+                )
+                ctx_bucket = next(
+                    (c for c in ctx_buckets if c >= max_len),
+                    int(getattr(self, "max_model_len", ctx_buckets[-1])),
+                )
         if dspark_rows.is_confidence_adaptive_enabled():
             now = self._clock()
             confidences = []
@@ -5036,12 +5069,18 @@ class NeuronScheduler(Scheduler):
                     else 1.0
                 )
                 itl_weights.append(short_boost * lag_boost)
-            padded_bucket = dspark_rows.padded_requests(len(running), self.num_seqs_buckets)
-            bucket_costs = {
-                g: t
-                for (pb, g), t in self._rows_graph_time_ema.items()
-                if pb == padded_bucket
-            }
+            if planner_v2:
+                bucket_costs = {
+                    key[1]: t
+                    for key, t in self._rows_graph_time_ema.items()
+                    if len(key) == 3 and key[0] == padded_bucket and key[2] == ctx_bucket
+                }
+            else:
+                bucket_costs = {
+                    key[1]: t
+                    for key, t in self._rows_graph_time_ema.items()
+                    if len(key) == 2 and key[0] == padded_bucket
+                }
             plan = dspark_rows.plan_step_confidence(
                 avail,
                 confidences,
@@ -5052,6 +5091,8 @@ class NeuronScheduler(Scheduler):
                 graph_costs=bucket_costs or None,
                 min_prob=dspark_rows.confidence_min_prob(),
                 share_pad_row=share_pad,
+                planner_v2=planner_v2,
+                min_drafts_per_req=min_per_req,
             )
         else:
             plan = dspark_rows.plan_step(
@@ -5061,10 +5102,16 @@ class NeuronScheduler(Scheduler):
                 self.num_seqs_buckets,
                 rank,
                 share_pad_row=share_pad,
+                min_drafts_per_req=min_per_req,
             )
-        self._last_planned_rows_graph = (
-            (plan.padded_reqs, plan.graph_rows) if plan is not None else None
-        )
+        if plan is not None:
+            self._last_planned_rows_graph = (
+                (plan.padded_reqs, plan.graph_rows, ctx_bucket)
+                if planner_v2
+                else (plan.padded_reqs, plan.graph_rows)
+            )
+        else:
+            self._last_planned_rows_graph = None
         drafts = plan.drafts if plan is not None else (0,) * len(running)
         self._rows_cut = []
         for r, d in zip(running, drafts):
