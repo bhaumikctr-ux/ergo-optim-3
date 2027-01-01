@@ -598,6 +598,14 @@ class NeuronScheduler(Scheduler):
             "prefill_pass_tokens": _scheduler_option(
                 neuron_config, "prefill_pass_tokens", 0
             ),
+            # Opt 5: adaptive pass-through debt ratio (default 1.0 = 1:1; 0.5 = 2:1)
+            # and starvation cap on how long a long prefill may be passed (default 0 = off).
+            "prefill_pass_debt_ratio": _scheduler_option(
+                neuron_config, "prefill_pass_debt_ratio", 1.0
+            ),
+            "prefill_pass_max_wait_s": _scheduler_option(
+                neuron_config, "prefill_pass_max_wait_s", 0.0
+            ),
             "waiting_order_age_s": _scheduler_option(
                 neuron_config, "waiting_order_age_s", 0.0
             ),
@@ -660,7 +668,8 @@ class NeuronScheduler(Scheduler):
         self._pass_memo: dict[str, tuple[int, float]] = {}
         self._passing = False
         self._pass_only: Request | None = None  # the request that may start now
-        self._pass_debt = 0
+        self._pass_debt: float = 0.0
+        self._long_prefill_first_passed_at: dict[str, float] = {}
         self.prefill_passes = 0
         self.prefill_pass_refusals: dict[str, int] = {}
         self._pass_logged_at: float | None = None
@@ -780,10 +789,10 @@ class NeuronScheduler(Scheduler):
             raise ValueError(f"decode_target_ms must be >= 0, got {target_ms}")
         refresh_s = float(options.get("prefix_refresh_s", 0.0))
         order = str(options.get("waiting_order", "fcfs")).strip().lower()
-        if order not in ("fcfs", "uncached_first", "aged_cost", "hit_first"):
+        if order not in ("fcfs", "uncached_first", "aged_cost", "hit_first", "sruw_yield"):
             raise ValueError(
-                "waiting_order must be fcfs, uncached_first, aged_cost or "
-                f"hit_first, got {order!r}"
+                "waiting_order must be fcfs, uncached_first, aged_cost, hit_first "
+                f"or sruw_yield, got {order!r}"
             )
         skip_s = float(options.get("waiting_skip_s", 600.0))
         if not (skip_s >= 0 and math.isfinite(skip_s)):
@@ -791,6 +800,16 @@ class NeuronScheduler(Scheduler):
         pass_tokens = int(options.get("prefill_pass_tokens", 0))
         if pass_tokens < 0:
             raise ValueError(f"prefill_pass_tokens must be >= 0, got {pass_tokens}")
+        pass_debt_ratio = float(options.get("prefill_pass_debt_ratio", 1.0))
+        if not (pass_debt_ratio > 0.0 and math.isfinite(pass_debt_ratio)):
+            raise ValueError(
+                f"prefill_pass_debt_ratio must be > 0 and finite, got {pass_debt_ratio}"
+            )
+        pass_max_wait_s = float(options.get("prefill_pass_max_wait_s", 0.0))
+        if not (pass_max_wait_s >= 0.0 and math.isfinite(pass_max_wait_s)):
+            raise ValueError(
+                f"prefill_pass_max_wait_s must be >= 0 and finite, got {pass_max_wait_s}"
+            )
         order_boost = float(options.get("waiting_order_boost", 1000.0))
         if not (order_boost > 0 and math.isfinite(order_boost)):
             raise ValueError(
@@ -881,6 +900,8 @@ class NeuronScheduler(Scheduler):
         self.waiting_order_boost = order_boost
         self.waiting_skip_s = skip_s
         self.prefill_pass_tokens = pass_tokens
+        self.prefill_pass_debt_ratio = pass_debt_ratio
+        self.prefill_pass_max_wait_s = pass_max_wait_s
         self.interleave_itl_guard = itl_guard
         self.interleave_itl_guard_osl = itl_guard_osl
         self.interleave_max_decode_steps = itl_max_steps
@@ -1071,7 +1092,7 @@ class NeuronScheduler(Scheduler):
             return
         if self.has_prefill_in_running:
             return
-        if self.waiting_order == "hit_first":
+        if self.waiting_order in ("hit_first", "sruw_yield"):
             self._order_hit_first()
             return
         manager = self.kv_cache_manager
@@ -1376,26 +1397,53 @@ class NeuronScheduler(Scheduler):
         fit_deferred.clear()
         fit_deferred.update(fit_unfit)
 
+        sruw_yield = self.waiting_order == "sruw_yield"
+        chunk_sz = max(
+            1,
+            int(
+                getattr(
+                    getattr(self, "scheduler_config", None),
+                    "max_num_batched_tokens",
+                    2048,
+                )
+                or 2048
+            ),
+        )
+
+        def _prio(req) -> tuple[float, int]:
+            rid = req.request_id
+            total_hit = live[rid][0]
+            if not sruw_yield:
+                return (float(-total_hit), 0)
+            prompt_len = max(1, int(req.num_prompt_tokens))
+            uncached = max(1, prompt_len - total_hit)
+            chunks_needed = max(1, (uncached + chunk_sz - 1) // chunk_sz)
+            # SRUW-Yield: maximize prompt_len / chunks_needed**1.25 so high-hit 1-chunk
+            # requests lead (deepest prompt first -> max tok/s/chip) while short prompts
+            # always beat long cold prompts (zero HOL blocking).
+            score = float(prompt_len) / (float(chunks_needed) ** 1.25)
+            return (-score, uncached)
+
         def key(req):
             rid = req.request_id
             if rid in passed:
-                return (5, 0, arrival.get(rid, last))
+                return (5, (0.0, 0), arrival.get(rid, last))
             waited = now - seen.get(rid, now)
             if age and waited >= 2 * age:
                 # Oldest first: a request that hits keep passing cannot wait longer.
-                return (0, 0, arrival.get(rid, last))
+                return (0, (0.0, 0), arrival.get(rid, last))
             if rid in fit_unfit:
                 # Proactively demote prompts whose HBM block need exceeds current free
                 # blocks behind fitting requests while preserving tier-1 aging among
                 # unfit requests and keeping them ahead of refused requests.
                 return (
                     3 if age and waited >= age else 4,
-                    -live[rid][0],
+                    _prio(req),
                     arrival.get(rid, last),
                 )
             return (
                 1 if age and waited >= age else 2,
-                -live[rid][0],
+                _prio(req),
                 arrival.get(rid, last),
             )
 
@@ -1581,18 +1629,30 @@ class NeuronScheduler(Scheduler):
             self.running.remove(aside)
             return aside
         self._passing = False
+        first_passed = getattr(self, "_long_prefill_first_passed_at", None)
+        if first_passed is None:
+            first_passed = self._long_prefill_first_passed_at = {}
         if len(prefills) != 1:
-            self._pass_debt = 0
+            self._pass_debt = 0.0
+            first_passed.clear()
             return None
         long_prefill = prefills[0]
+        if first_passed:
+            for stale_id in [k for k in first_passed if k != long_prefill.request_id]:
+                first_passed.pop(stale_id, None)
         if (
             not self.prefill_pass_tokens
-            or self._pass_debt > 0
+            or self._pass_debt >= 1.0 - 1e-9
             or not (self.waiting or self.kv_holding_waiting)
             or self.pause_state != PauseState.UNPAUSED
             or long_prefill.lora_request is not None
         ):
             return None
+        max_wait_s = float(getattr(self, "prefill_pass_max_wait_s", 0.0) or 0.0)
+        if max_wait_s > 0.0:
+            first_at = first_passed.get(long_prefill.request_id)
+            if first_at is not None and (self._clock() - first_at) >= max_wait_s:
+                return self._no_pass("long prefill max wait")
         if self.at_capacity:
             return self._no_pass("no free seat")
         if any(self._is_structured_output_grammar_waiter(r) for r in self.waiting):
@@ -1606,6 +1666,7 @@ class NeuronScheduler(Scheduler):
         candidate = self._pass_candidate(long_prefill)
         if candidate is None:
             return None
+        first_passed.setdefault(long_prefill.request_id, self._clock())
         if candidate in self.waiting:
             self.waiting.remove(candidate)
             self.waiting.appendleft(candidate)
@@ -1642,10 +1703,11 @@ class NeuronScheduler(Scheduler):
         """After a prefill step: count the chunks of passing requests (the debt to
         the long prompt) and take off the ones the long prompt has had since."""
         if aside is None:
-            if self._pass_debt and scheduled:
-                self._pass_debt -= 1
+            if self._pass_debt > 0.0 and scheduled:
+                self._pass_debt = max(0.0, float(self._pass_debt) - 1.0)
             return
-        self._pass_debt += 1  # also when the KV cache refused the request after all
+        ratio = float(getattr(self, "prefill_pass_debt_ratio", 1.0) or 1.0)
+        self._pass_debt = float(self._pass_debt) + ratio  # also when the KV cache refused the request after all
         if scheduled and not self._passing:
             self._passing = True
             self.prefill_passes += 1
@@ -1669,7 +1731,7 @@ class NeuronScheduler(Scheduler):
         free count changed since the last pass, and for ``HIT_PROTECT_EVERY_S``
         after a pass for the same requests: the blocks sit at the far end of the
         free queue, which takes many steps to turn over."""
-        if self.waiting_order != "hit_first" or not self.waiting:
+        if self.waiting_order not in ("hit_first", "sruw_yield") or not self.waiting:
             return
         manager = self.kv_cache_manager
         if not getattr(manager, "enable_caching", False):
@@ -4387,7 +4449,7 @@ class NeuronScheduler(Scheduler):
             order_started = time.perf_counter()
             self._run_optional("waiting_order", self._order_waiting)
             self._step_trace.note_order_waiting(time.perf_counter() - order_started)
-        if self.waiting_order == "hit_first":
+        if self.waiting_order in ("hit_first", "sruw_yield"):
             self._run_optional("hit_first_protect", self._protect_hit_paths)
         if self.kv_cache_manager is not self._tracked_kv_cache_manager:
             # Code replaced the KV cache manager. Track the new one.

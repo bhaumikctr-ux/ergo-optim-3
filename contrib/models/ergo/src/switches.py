@@ -236,6 +236,14 @@ SWITCHES: dict[str, Switch] = {
         "8", "host", SETTINGS, read_in="vllm_neuron/vllm/core/scheduler.py",
         evidence="Host-side minimum running decode count before B-Cap admission governor can hold new waiters.",
     ),
+    _P + "PREFILL_PASS_DEBT_RATIO": Switch(
+        "1.0", "host", SETTINGS, read_in="vllm_neuron/vllm/core/scheduler.py",
+        evidence="Host-side debt increment per passing prefill chunk (1.0 = 1:1, 0.5 = 2:1); no graph change.",
+    ),
+    _P + "PREFILL_PASS_MAX_WAIT_S": Switch(
+        "0", "host", SETTINGS, read_in="vllm_neuron/vllm/core/scheduler.py",
+        evidence="Host-side starvation bound (seconds) after which a long prefill stops being passed; no graph change.",
+    ),
 }
 
 

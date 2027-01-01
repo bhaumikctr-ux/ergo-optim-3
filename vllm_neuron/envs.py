@@ -54,6 +54,9 @@ if TYPE_CHECKING:
     VLLM_NEURON_WAITING_ORDER_BOOST: Optional[str] = None
     VLLM_NEURON_WAITING_SKIP_S: Optional[str] = None
     VLLM_NEURON_PREFILL_PASS_TOKENS: Optional[str] = None
+    # Opt 5: adaptive prefill pass-through debt ratio and max-wait starvation bound (host-only).
+    VLLM_NEURON_PREFILL_PASS_DEBT_RATIO: Optional[str] = None
+    VLLM_NEURON_PREFILL_PASS_MAX_WAIT_S: Optional[str] = None
     # Per-request projected-ITL interleave guard + risk-gated prefill sub-chunking.
     # Default off (0); host-only scheduler options (hot-toggleable via control file).
     VLLM_NEURON_INTERLEAVE_ITL_GUARD: Optional[str] = None
@@ -647,6 +650,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # tokens may run between the chunks of a longer prompt (default 0: off).
     "VLLM_NEURON_PREFILL_PASS_TOKENS": lambda: os.getenv(
         "VLLM_NEURON_PREFILL_PASS_TOKENS"
+    ),
+    "VLLM_NEURON_PREFILL_PASS_DEBT_RATIO": lambda: os.getenv(
+        "VLLM_NEURON_PREFILL_PASS_DEBT_RATIO"
+    ),
+    "VLLM_NEURON_PREFILL_PASS_MAX_WAIT_S": lambda: os.getenv(
+        "VLLM_NEURON_PREFILL_PASS_MAX_WAIT_S"
     ),
     # Opportunity-yielding projected-ITL interleave guard + risk-gated prefill sub-chunking (off by default).
     "VLLM_NEURON_INTERLEAVE_ITL_GUARD": lambda: os.getenv(
